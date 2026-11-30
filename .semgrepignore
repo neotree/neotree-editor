@@ -1,4 +1,0 @@
-# Keep the scan scope explicit rather than inheriting Semgrep's default ignores.
-# Next.js writes generated, minified bundles here; scan their source files instead.
-# Committed build output is separately scanned by the repository policy gate.
-/build/
