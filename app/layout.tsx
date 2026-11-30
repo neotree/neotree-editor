@@ -111,6 +111,7 @@ export default async function RootLayout({
                                 {...authenticatedUser}
                                 {...dataKeysActions}
                                 {...socketEventsActions}
+                                country={process.env.NEXT_PUBLIC_APP_COUNTRY || ''}
                                 sites={sites.data || []}
                                 sys={sys}
                                 getSites={getSitesWithoutConfidentialData}
