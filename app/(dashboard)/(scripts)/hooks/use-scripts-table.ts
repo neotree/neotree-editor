@@ -179,7 +179,7 @@ export function useScriptsTable({ scripts: scriptsParam }: UseScriptsTableParams
         },
         {
           danger: true,
-          title: `${action === 'archive' ? 'Archived' : 'Unarchived'} scripts`,
+          title: `${action === 'archive' ? 'Archive' : 'Unarchive'} scripts`,
           message: `Are you sure you want to ${action === 'archive' ? 'archive' : 'unarchive'} scripts?`,
           positiveLabel: `Yes, ${action === 'archive' ? 'archive' : 'unarchive'}`,
         },
