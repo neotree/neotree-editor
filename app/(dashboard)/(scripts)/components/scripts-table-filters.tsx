@@ -15,8 +15,8 @@ import { Loader } from "@/components/loader";
 
 const statusFilters = [
     {
-        value: 'all',
-        label: 'All scripts',
+        value: 'active',
+        label: 'Active scripts',
     },
     {
         value: 'archived',
