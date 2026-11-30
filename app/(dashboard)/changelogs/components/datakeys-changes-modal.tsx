@@ -57,6 +57,7 @@ export function DataKeysChangesModal({
             const sheetData = await generateSheetData({ entry, });
             const _formData: typeof formData = sheetData.map((item, i) => [
                 { label: 'Script name', value: item.script_name, field: 'script_name', index: i, },
+                { label: 'Country', value: item.country, field: 'country', index: i, },
                 { label: 'Site', value: item.site, field: 'site', index: i, },
                 { label: 'Change type', value: item.change_type, field: 'change_type', index: i, },
                 { label: 'Field label', value: item.field_label, field: 'field_label', index: i, },
@@ -89,7 +90,6 @@ export function DataKeysChangesModal({
             name: `v${entry.dataVersion}`,
             rows: sheetData.map(item => {
                 const { 
-                    country,
                     script_id, 
                     ...row 
                 } = item;
@@ -252,7 +252,7 @@ async function generateSheetData({ entry, }: {
             const item: SheetDataItem = {
                 script_name: s.scriptTitle || '',
                 script_id: s.scriptId || '',
-                country: '',
+                country: process.env.NEXT_PUBLIC_APP_COUNTRY || '',
                 site: '',
                 form: '',
                 version_from: s.dataVersion ? `${s.dataVersion - 1 || ''}` : '',
