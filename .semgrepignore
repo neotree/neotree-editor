@@ -1,3 +1,4 @@
-# Intentionally empty: keeping an explicit root file prevents Semgrep's upstream
-# default ignore template from changing this repository's scan scope over time.
-# Add narrow exclusions only through security review.
+# Keep the scan scope explicit rather than inheriting Semgrep's default ignores.
+# Next.js writes generated, minified bundles here; scan their source files instead.
+# Committed build output is separately scanned by the repository policy gate.
+/build/
