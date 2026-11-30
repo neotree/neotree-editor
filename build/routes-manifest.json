@@ -341,12 +341,6 @@
       "namedRegex": "^/changelogs/pending(?:/)?$"
     },
     {
-      "page": "/changes",
-      "regex": "^/changes(?:/)?$",
-      "routeKeys": {},
-      "namedRegex": "^/changes(?:/)?$"
-    },
-    {
       "page": "/conditional-exp",
       "regex": "^/conditional\\-exp(?:/)?$",
       "routeKeys": {},
