@@ -102,5 +102,22 @@ async function _deleteProblemsNow(
 
 /** Queued behind this editor's other content writers (lib/server/content-write-lock.ts), unless inside a caller's transaction. */
 export async function _deleteProblems(...args: Parameters<typeof _deleteProblemsNow>): ReturnType<typeof _deleteProblemsNow> {
-    return queueContentWrite('a problem deletion', args[0] as any, () => _deleteProblemsNow(...args));
+    return queueContentWrite('a problem deletion', args[0] as any, async () => {
+        // A linked script's CDS-suggested list is kept identical to its linked lists (NEOAPP-1606).
+        const { withLinkedOptionListSync, cdsMemberPicker } = await import('@/databases/mutations/linked-option-lists');
+        // only the linked lists of the scripts these rows belong to (deleting a whole script deletes the script
+        // first, so its lists read as gone and nothing is synced)
+        const pick = cdsMemberPicker('cds_problems', {
+            scriptIds: args[0].scriptsIds || [],
+            rowIds: args[0].problemsIds || [],
+            unknownRows: !args[0].scriptsIds?.length && !args[0].problemsIds?.length,
+            client: args[0].client,
+        });
+        return withLinkedOptionListSync({
+            draftOrigin: args[0].draftOrigin,
+            userId: args[0].userId || undefined,
+            client: args[0].client,
+            pick,
+        }, () => _deleteProblemsNow(...args));
+    });
 }
