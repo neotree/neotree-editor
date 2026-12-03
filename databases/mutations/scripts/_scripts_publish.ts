@@ -18,17 +18,21 @@ import { _saveScriptsHistory } from "./_scripts_history"
 import { getPublishedEntityVersion } from "@/lib/changelog-rollback"
 import { buildDeleteChangeSnapshots } from "@/lib/changelog-publish"
 import { buildPublishedChildScriptReference, resolvePublishedScriptId } from "@/lib/script-draft-publish"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 export async function _publishScripts({
   userId,
   publisherUserId,
   dataVersion,
   client,
+  selection,
 }: {
   userId?: string | null
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const results: { success: boolean; errors?: string[] } = { success: false }
   const changeLogs: SaveChangeLogData[] = []
@@ -42,8 +46,10 @@ export async function _publishScripts({
 
   try {
     const executor = client
+    const selectedDrafts = selectionWhere(scriptsDrafts.scriptDraftId, selection?.scriptDraftIds)
+    const selectedDeletions = selectionWhere(pendingDeletion.id, selection?.pendingDeletionIds)
     const drafts = await executor.query.scriptsDrafts.findMany({
-      where: !userId ? undefined : eq(scriptsDrafts.createdByUserId, userId),
+      where: and(!userId ? undefined : eq(scriptsDrafts.createdByUserId, userId), selectedDrafts),
     })
     const inserts = drafts
       .filter((c) => !c.scriptId)
@@ -175,10 +181,29 @@ export async function _publishScripts({
         .where(eq(pendingDeletion.scriptDraftId, draft.scriptDraftId))
     }
 
+    // Publishing a selection: a selected screen/diagnosis/problem deletion can still point at its script's
+    // draft when that draft was not selected. Detach it the same way, or the cleanup below would drop it
+    // before the child publishers apply it. (The child is published, so its script is too.)
+    if (selection?.pendingDeletionIds.length) {
+      await executor
+        .update(pendingDeletion)
+        .set({ scriptDraftId: null })
+        .where(and(
+          inArray(pendingDeletion.id, selection.pendingDeletionIds),
+          isNotNull(pendingDeletion.scriptDraftId),
+          or(
+            isNotNull(pendingDeletion.screenId),
+            isNotNull(pendingDeletion.diagnosisId),
+            isNotNull(pendingDeletion.problemId),
+          ),
+        ))
+    }
+
     let deleted = await executor.query.pendingDeletion.findMany({
       where: and(
         isNotNull(pendingDeletion.scriptId),
         !userId ? undefined : eq(pendingDeletion.createdByUserId, userId),
+        selectedDeletions,
       ),
       columns: { scriptId: true },
       with: {
@@ -186,7 +211,7 @@ export async function _publishScripts({
       },
     })
 
-    await executor.delete(scriptsDrafts).where(!userId ? undefined : eq(scriptsDrafts.createdByUserId, userId))
+    await executor.delete(scriptsDrafts).where(and(!userId ? undefined : eq(scriptsDrafts.createdByUserId, userId), selectedDrafts))
 
     deleted = deleted.filter((c) => c.script)
 
@@ -256,6 +281,7 @@ export async function _publishScripts({
         and(
           or(isNotNull(pendingDeletion.scriptId), isNotNull(pendingDeletion.scriptDraftId)),
           !userId ? undefined : eq(pendingDeletion.createdByUserId, userId),
+          selectedDeletions,
         ),
       )
 
