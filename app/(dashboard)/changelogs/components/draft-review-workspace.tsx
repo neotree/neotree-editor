@@ -255,20 +255,13 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
       setSelectedIds((previous) => {
         const next = new Set(previous)
         toggled.forEach((entry) => {
-          if (!checked) {
-            next.delete(entry.id)
-            return
-          }
-          next.add(entry.id)
-          // Ticking a change of a never-published script ticks the script too: they can only go out together.
-          const parentId = getNewParentScriptEntryId(entry)
-          const parent = parentId ? entries.find((candidate) => candidate.id === parentId && isNewScriptDraft(candidate)) : null
-          if (parent) next.add(parent.id)
+          if (checked) next.add(entry.id)
+          else next.delete(entry.id)
         })
         return next
       })
     },
-    [entries],
+    [],
   )
 
   const selection: DraftSelectionControls | undefined = viewOnly
@@ -276,6 +269,26 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
     : { isSelected: (entry) => selectedIds.has(entry.id), toggleEntries }
 
   const selectedEntries = useMemo(() => entries.filter((entry) => selectedIds.has(entry.id)), [entries, selectedIds])
+
+  // A change of a never-published script can only be published together with the script, so publishing adds
+  // the script. Discarding does not: it removes exactly what was ticked.
+  const addedScripts = useMemo(() => {
+    const added = new Map<string, PendingDraftQueueEntry>()
+    selectedEntries.forEach((entry) => {
+      const parentId = getNewParentScriptEntryId(entry)
+      if (!parentId || selectedIds.has(parentId) || added.has(parentId)) return
+      const parent = entries.find((candidate) => candidate.id === parentId && isNewScriptDraft(candidate))
+      if (parent) added.set(parentId, parent)
+    })
+    return Array.from(added.values())
+  }, [entries, selectedEntries, selectedIds])
+
+  const publishEntries = useMemo(() => [...selectedEntries, ...addedScripts], [selectedEntries, addedScripts])
+
+  const publishNotes = useMemo(
+    () => addedScripts.map((script) => `"${script.title}" has never been published, so it is published too: its screens, diagnoses and problems can't go out without it.`),
+    [addedScripts],
+  )
 
   const discardNotes = useMemo(() => {
     const notes: string[] = []
@@ -529,7 +542,8 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
             />
             <PublishDrafts
               variant="publish"
-              selectedEntries={selectedEntries}
+              selectedEntries={publishEntries}
+              selectionNotes={publishNotes}
               trigger={
                 <Button type="button" size="sm">
                   Publish selected

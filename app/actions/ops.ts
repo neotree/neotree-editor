@@ -44,7 +44,8 @@ import {
   screensDrafts,
   scriptsDrafts,
 } from "@/databases/pg/schema"
-import { and, count, eq, inArray, isNull, sql } from "drizzle-orm"
+import { and, count, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm"
+import type { DbOrTransaction } from "@/databases/pg/db-client"
 import { parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 import { describeError } from "@/lib/server/db-errors";
 
@@ -1372,7 +1373,12 @@ export const countAllDrafts = async () => {
  * Every selected change must still be queued and within reach: your own, unless an admin is acting on
  * everyone's (userId null). Otherwise the filters would just skip it and the editor would think it went out.
  */
-async function assertSelectionInScope(selection: DraftSelection, userId: string | null | undefined, verb: "published" | "discarded") {
+async function assertSelectionInScope(
+  selection: DraftSelection,
+  userId: string | null | undefined,
+  verb: "published" | "discarded",
+  client: DbOrTransaction = db,
+) {
   const lists = [
     { ids: selection.scriptDraftIds, table: scriptsDrafts, id: scriptsDrafts.scriptDraftId, owner: scriptsDrafts.createdByUserId },
     { ids: selection.screenDraftIds, table: screensDrafts, id: screensDrafts.screenDraftId, owner: screensDrafts.createdByUserId },
@@ -1388,7 +1394,7 @@ async function assertSelectionInScope(selection: DraftSelection, userId: string 
   let missing = 0
   for (const list of lists) {
     if (!list.ids.length) continue
-    const [row] = await db
+    const [row] = await client
       .select({ total: count() })
       .from(list.table as any)
       .where(and(inArray(list.id as any, list.ids), !userId ? undefined : eq(list.owner as any, userId)))
@@ -1408,7 +1414,7 @@ async function assertSelectionInScope(selection: DraftSelection, userId: string 
  * A screen, diagnosis or problem of a script that has never been published can only go out with that script:
  * the published row needs the script to exist.
  */
-async function assertSelectedChildrenHaveScripts(selection: DraftSelection) {
+async function assertSelectedChildrenHaveScripts(selection: DraftSelection, client: DbOrTransaction = db) {
   const children = [
     { ids: selection.screenDraftIds, table: screensDrafts, id: screensDrafts.screenDraftId },
     { ids: selection.diagnosisDraftIds, table: diagnosesDrafts, id: diagnosesDrafts.diagnosisDraftId },
@@ -1418,7 +1424,7 @@ async function assertSelectedChildrenHaveScripts(selection: DraftSelection) {
   const missingScriptDraftIds = new Set<string>()
   for (const child of children) {
     if (!child.ids.length) continue
-    const rows = await db
+    const rows = await client
       .select({ scriptDraftId: child.table.scriptDraftId })
       .from(child.table)
       .where(and(inArray(child.id, child.ids), isNull(child.table.scriptId)))
@@ -1428,7 +1434,7 @@ async function assertSelectedChildrenHaveScripts(selection: DraftSelection) {
   }
   if (!missingScriptDraftIds.size) return
 
-  const scriptRows = await db
+  const scriptRows = await client
     .select({ data: scriptsDrafts.data })
     .from(scriptsDrafts)
     .where(inArray(scriptsDrafts.scriptDraftId, Array.from(missingScriptDraftIds)))
@@ -1438,6 +1444,40 @@ async function assertSelectedChildrenHaveScripts(selection: DraftSelection) {
     "Nothing was published. These scripts have never been published, so their screens, diagnoses and problems can only be published together with them. Select the script as well:",
     ...titles,
   ].join("<br />"))
+}
+
+/**
+ * Discarding a selected draft of a script that IS published: screen, diagnosis and problem changes saved while
+ * that draft existed point at it through a cascading foreign key, so deleting it would take them along even
+ * though they were not selected. They also carry the published script's id, so unlink them from the draft and
+ * they stay queued on their own. (Children of a never-published script have no script to fall back on and do
+ * go with it; the discard dialog says so.)
+ */
+async function detachUnselectedChildrenOfPublishedScripts(selection: DraftSelection, client: DbOrTransaction) {
+  if (!selection.scriptDraftIds.length) return
+  const ofSelectedScripts = <T>(column: T) => inArray(column as any, selection.scriptDraftIds)
+
+  await client.update(screensDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(screensDrafts.scriptDraftId),
+    isNotNull(screensDrafts.scriptId),
+    selection.screenDraftIds.length ? notInArray(screensDrafts.screenDraftId, selection.screenDraftIds) : undefined,
+  ))
+  await client.update(diagnosesDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(diagnosesDrafts.scriptDraftId),
+    isNotNull(diagnosesDrafts.scriptId),
+    selection.diagnosisDraftIds.length ? notInArray(diagnosesDrafts.diagnosisDraftId, selection.diagnosisDraftIds) : undefined,
+  ))
+  await client.update(problemsDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(problemsDrafts.scriptDraftId),
+    isNotNull(problemsDrafts.scriptId),
+    selection.problemDraftIds.length ? notInArray(problemsDrafts.problemDraftId, selection.problemDraftIds) : undefined,
+  ))
+  // Queued deletions of a published script's screens, diagnoses and problems (not of the script itself).
+  await client.update(pendingDeletion).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(pendingDeletion.scriptDraftId),
+    or(isNotNull(pendingDeletion.screenId), isNotNull(pendingDeletion.diagnosisId), isNotNull(pendingDeletion.problemId)),
+    selection.pendingDeletionIds.length ? notInArray(pendingDeletion.id, selection.pendingDeletionIds) : undefined,
+  ))
 }
 
 export async function publishData({
@@ -1483,6 +1523,7 @@ export async function publishData({
     }
 
     // Publishing a selection: only the chosen drafts / queued deletions go out, the rest stay queued.
+    // Checked here to fail fast, and again inside the transaction where no other publish/discard can interleave.
     const selection = entryIds === undefined ? undefined : parseDraftSelection(entryIds)
     if (selection) {
       await assertSelectionInScope(selection, userId, "published")
@@ -1580,6 +1621,15 @@ export async function publishData({
       }
 
       const nextDataVersion = Number(editor.dataVersion) + 1
+
+      // Re-checked under the content write lock: a publish/discard that finished meanwhile may have taken
+      // some of the selected changes, and they must not silently drop out of this release.
+      let dataKeyOperationsQueuedBefore: Map<string, number> | undefined
+      if (selection) {
+        await assertSelectionInScope(selection, userId, "published", tx)
+        await assertSelectedChildrenHaveScripts(selection, tx)
+        dataKeyOperationsQueuedBefore = await dataKeysMutations._countDataKeyOperationQueue({ userId, client: tx })
+      }
 
       const publishConfigKeys = await configKeysMutations._publishConfigKeys({
         userId,
@@ -1696,6 +1746,7 @@ export async function publishData({
         actorUserId: publisherUserId,
         dataVersion: nextDataVersion,
         onlyIfCleared: !!selection,
+        queuedBefore: dataKeyOperationsQueuedBefore,
         client: tx,
       })
 
@@ -1781,6 +1832,12 @@ export async function discardDrafts({
     }
 
     await runContentTransaction({ label: await describeWriter('a discard of unpublished changes', session?.user?.userId) }, async (tx) => {
+      if (selection) {
+        // Re-checked under the content write lock (see publishData).
+        await assertSelectionInScope(selection, userId, "discarded", tx)
+        await detachUnselectedChildrenOfPublishedScripts(selection, tx)
+      }
+
       await tx.delete(configKeysDrafts).where(and(byUser(configKeysDrafts.createdByUserId), selectionWhere(configKeysDrafts.configKeyDraftId, selection?.configKeyDraftIds)))
       await tx.delete(hospitalsDrafts).where(and(byUser(hospitalsDrafts.createdByUserId), selectionWhere(hospitalsDrafts.hospitalDraftId, selection?.hospitalDraftIds)))
       await tx.delete(drugsLibraryDrafts).where(and(byUser(drugsLibraryDrafts.createdByUserId), selectionWhere(drugsLibraryDrafts.itemDraftId, selection?.drugsLibraryDraftIds)))
