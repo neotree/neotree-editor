@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useState, type ReactNode } from "react"
 import axios from "axios"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
@@ -36,9 +36,36 @@ import { pendingChangesAPI } from "@/lib/indexed-db"
 import type { DataKeyIntegrityPublishDetails } from "@/lib/data-key-integrity"
 import { isDataKeyIntegrityPublishDetails, isConfidentialDowngradeDetails } from "@/lib/publish-data"
 import { getDataKeyIntegrityRulesHref } from "@/lib/data-key-integrity-rules"
+import type { PendingDraftQueueEntry } from "@/app/actions/ops"
 
 type Props = {
   variant: "publish" | "discard"
+  /** Publish / discard only these pending-draft-queue entries instead of everything. */
+  selectedEntries?: PendingDraftQueueEntry[]
+  /** Extra lines shown in the confirmation (e.g. what else goes with the selection). */
+  selectionNotes?: string[]
+  trigger?: ReactNode
+}
+
+// Pending-draft-queue entity types -> the entity types the browser's pending-change log uses.
+const pendingChangeEntityTypes: Partial<Record<PendingDraftQueueEntry["entityType"], string>> = {
+  script: "script",
+  screen: "screen",
+  diagnosis: "diagnosis",
+  problem: "problem",
+  config_key: "configKey",
+  drugs_library: "drugsLibraryItem",
+  data_key: "dataKey",
+  alias: "alias",
+}
+
+/** After publishing or discarding a selection, forget only the local change log of those entities. */
+async function clearSelectedPendingChanges(entries: PendingDraftQueueEntry[]) {
+  for (const entry of entries) {
+    const entityType = pendingChangeEntityTypes[entry.entityType]
+    const ids = new Set([entry.entityId, entry.draftId, entry.publishedEntityId].filter(Boolean) as string[])
+    for (const id of ids) await pendingChangesAPI.clearEntityChanges(id, entityType)
+  }
 }
 
 const scopeOptions = [
@@ -73,7 +100,7 @@ function getRuleCounts(details: DataKeyIntegrityPublishDetails) {
     .map(([label, count]) => ({ label, count }))
 }
 
-export function PublishDrafts({ variant }: Props) {
+export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigger: customTrigger }: Props) {
   const { alert } = useAlertModal()
   const pathname = usePathname()
   const [loading, setLoading] = useState(false)
@@ -88,6 +115,18 @@ export function PublishDrafts({ variant }: Props) {
 
   const { publishData: _publishData, discardDrafts: _discardDrafts, authenticatedUser } = useAppContext()
   const isCreatingDataKey = pathname === "/data-keys/new"
+
+  const isSelection = !!selectedEntries
+  const selectionCount = selectedEntries?.length || 0
+  const selectionLabel = `${selectionCount} selected ${selectionCount === 1 ? "change" : "changes"}`
+  // An admin acting on someone else's drafts must ask for everyone's scope; the selection still limits it.
+  const requestScope = selectedEntries
+    ? (selectedEntries.some((entry) => entry.createdByUserId !== authenticatedUser?.userId) ? 1 : 0)
+    : Number(scope)
+  const clearLocalChanges = useCallback(async () => {
+    if (selectedEntries) await clearSelectedPendingChanges(selectedEntries)
+    else await pendingChangesAPI.clearAllChanges()
+  }, [selectedEntries])
 
   // Discarding also restores data keys queued for deletion — surface that so
   // the choice is informed rather than discovered later.
@@ -131,7 +170,8 @@ export function PublishDrafts({ variant }: Props) {
 
       // TODO: Replace this with server action
       const response = await axios.post("/api/ops/publish-data", {
-        scope: Number(scope),
+        scope: requestScope,
+        entryIds: selectedEntries?.map((entry) => entry.id),
         ...overrides,
       } satisfies Parameters<typeof _publishData>[0])
       const res = response.data as Awaited<ReturnType<typeof _publishData>>
@@ -160,14 +200,15 @@ export function PublishDrafts({ variant }: Props) {
           })
         }
       } else {
-        await pendingChangesAPI.clearAllChanges()
+        await clearLocalChanges()
 
+        const published = isSelection ? `${selectionLabel} published successfully` : "Data published successfully"
         alert({
           variant: res.warnings?.length ? "info" : "success",
           title: res.warnings?.length ? "Published with warnings" : "Success",
           message: res.warnings?.length
-            ? `Data published successfully.<br /><br />${res.warnings.map((warning) => `<div class="mb-1 text-sm">${warning}</div>`).join("")}`
-            : "Data published successfully!",
+            ? `${published}.<br /><br />${res.warnings.map((warning) => `<div class="mb-1 text-sm">${warning}</div>`).join("")}`
+            : `${published}!`,
           onClose: () => window.location.reload(),
         })
       }
@@ -180,7 +221,7 @@ export function PublishDrafts({ variant }: Props) {
     } finally {
       setLoading(false)
     }
-  }, [scope, alert, isCreatingDataKey])
+  }, [requestScope, selectedEntries, isSelection, selectionLabel, clearLocalChanges, alert, isCreatingDataKey])
 
   const discardDrafts = useCallback(async () => {
     try {
@@ -190,7 +231,8 @@ export function PublishDrafts({ variant }: Props) {
 
       // TODO: Replace this with server action
       const response = await axios.post("/api/ops/discard-drafts", {
-        scope: Number(scope),
+        scope: requestScope,
+        entryIds: selectedEntries?.map((entry) => entry.id),
       } satisfies Parameters<typeof _discardDrafts>[0])
       const res = response.data as Awaited<ReturnType<typeof _discardDrafts>>
 
@@ -201,12 +243,12 @@ export function PublishDrafts({ variant }: Props) {
           message: res.errors.map((e) => `<div class="mb-1 text-sm text-danger">${e}</div>`).join(""),
         })
       } else {
-        await pendingChangesAPI.clearAllChanges()
+        await clearLocalChanges()
 
         alert({
           variant: "success",
           title: "Success",
-          message: "Data discarded successfully!",
+          message: isSelection ? `${selectionLabel} discarded successfully!` : "Data discarded successfully!",
           onClose: () => window.location.reload(),
         })
       }
@@ -219,9 +261,9 @@ export function PublishDrafts({ variant }: Props) {
     } finally {
       setLoading(false)
     }
-  }, [scope, alert])
+  }, [requestScope, selectedEntries, isSelection, selectionLabel, clearLocalChanges, alert])
 
-  const trigger =
+  const trigger = customTrigger ? customTrigger :
     variant === "discard" ? (
       <Button variant="destructive" className="h-auto text-xs px-2 py-1">
         Discard changes
@@ -469,7 +511,7 @@ export function PublishDrafts({ variant }: Props) {
 
       <Dialog
         onOpenChange={(open) => {
-          if (open && variant === "discard") fetchPendingDeletions()
+          if (open && variant === "discard" && !isSelection) fetchPendingDeletions()
         }}
       >
         <DialogTrigger asChild>{trigger}</DialogTrigger>
@@ -477,10 +519,33 @@ export function PublishDrafts({ variant }: Props) {
           {loading && <Loader overlay />}
 
           <DialogHeader>
-            <DialogTitle>{ucFirst(variant)} data</DialogTitle>
-            <DialogDescription></DialogDescription>
+            <DialogTitle>{isSelection ? `${ucFirst(variant)} ${selectionLabel}` : `${ucFirst(variant)} data`}</DialogTitle>
+            <DialogDescription>
+              {isSelection
+                ? `Only the changes below are ${variant === "discard" ? "discarded" : "published"}. Everything else stays in the queue.`
+                : ""}
+            </DialogDescription>
           </DialogHeader>
 
+          {selectedEntries ? (
+            <div className="space-y-3">
+              <ul className="max-h-48 list-inside list-disc overflow-y-auto text-sm">
+                {selectedEntries.map((entry) => (
+                  <li key={entry.id}>
+                    {entry.title} <span className="text-muted-foreground">({entry.action})</span>
+                  </li>
+                ))}
+              </ul>
+              {selectionNotes?.map((note) => (
+                <div
+                  key={note}
+                  className="rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-sm text-amber-900 dark:text-amber-100"
+                >
+                  {note}
+                </div>
+              ))}
+            </div>
+          ) : (
           <div>
             <RadioGroup
               defaultValue={scopeOptions[0].value}
@@ -496,9 +561,13 @@ export function PublishDrafts({ variant }: Props) {
                 </div>
               ))}
             </RadioGroup>
+            <Link href="/changelogs/pending" className="mt-4 inline-block text-sm text-primary underline-offset-4 hover:underline">
+              Choose which changes to {variant}&hellip;
+            </Link>
           </div>
+          )}
 
-          {variant === "discard" && pendingDeletionCount > 0 && (
+          {variant === "discard" && !isSelection && pendingDeletionCount > 0 && (
             <div className="rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
               {pendingDeletionCount} data key{pendingDeletionCount === 1 ? "" : "s"} queued for deletion will be restored.
             </div>
@@ -513,7 +582,7 @@ export function PublishDrafts({ variant }: Props) {
               variant={variant === "discard" ? "destructive" : undefined}
               onClick={variant === "discard" ? discardDrafts : () => publishData()}
             >
-              {ucFirst(variant)} data
+              {isSelection ? `${ucFirst(variant)} selected` : `${ucFirst(variant)} data`}
             </Button>
           </DialogFooter>
         </DialogContent>

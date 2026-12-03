@@ -12,7 +12,9 @@ import {
     captureMergeDraftRows,
     restoreMergeDraftRows,
     sameMergeDraftRows,
+    type MergeDraftRows,
     type MergeSnapshot,
+    type MergeSnapshotScope,
 } from './_merge-snapshot';
 import { describeError } from '@/lib/server/db-errors';
 
@@ -94,6 +96,7 @@ export async function _settleDataKeyOperations({
     userId,
     actorUserId,
     dataVersion,
+    onlyIfCleared,
     client,
 }: {
     outcome: 'published' | 'discarded';
@@ -102,6 +105,11 @@ export async function _settleDataKeyOperations({
     actorUserId?: string | null;
     /** The release the drafts went out in (published only). */
     dataVersion?: number | null;
+    /**
+     * Publishing or discarding a selection: settle only the operations none of whose drafts or queued
+     * deletions are left. The others keep their snapshot and stay revertible.
+     */
+    onlyIfCleared?: boolean;
     client: DbOrTransaction;
 }) {
     if (!(await hasOperationHistory(client))) {
@@ -110,10 +118,16 @@ export async function _settleDataKeyOperations({
     }
 
     const now = new Date();
-    const scope = and(
+    let scope = and(
         eq(dataKeyMerges.status, 'applied'),
         userId ? eq(dataKeyMerges.createdByUserId, userId) : undefined,
     );
+
+    if (onlyIfCleared) {
+        const cleared = await clearedOperationIds({ where: scope, client });
+        if (!cleared.length) return;
+        scope = and(scope, inArray(dataKeyMerges.mergeId, cleared));
+    }
 
     if (outcome === 'published' && dataVersion != null) {
         await tagReleaseChangeLogs({ where: scope, dataVersion, client });
@@ -124,6 +138,35 @@ export async function _settleDataKeyOperations({
             ? { status: 'published', publishedAt: now, publishedByUserId: actorUserId || null, publishedDataVersion: dataVersion ?? null, snapshot: {} }
             : { status: 'discarded', discardedAt: now, snapshot: {} })
         .where(scope);
+}
+
+/** Applied operations with nothing left in the queue: no draft or queued deletion of theirs remains. */
+async function clearedOperationIds({ where, client }: { where: ReturnType<typeof and>; client: DbOrTransaction }) {
+    const records = await client
+        .select({
+            mergeId: dataKeyMerges.mergeId,
+            createdByUserId: dataKeyMerges.createdByUserId,
+            scriptIds: dataKeyMerges.scriptIds,
+            snapshot: dataKeyMerges.snapshot,
+        })
+        .from(dataKeyMerges)
+        .where(where);
+
+    const cleared: string[] = [];
+    for (const record of records) {
+        const recorded = asObject(record.snapshot)?.scope as Partial<MergeSnapshotScope> | undefined;
+        const scope: MergeSnapshotScope = {
+            scriptIds: recorded?.scriptIds || asObject(record.scriptIds) || [],
+            dataKeyIds: recorded?.dataKeyIds || [],
+            dataKeyUniqueKeys: recorded?.dataKeyUniqueKeys || [],
+        };
+        const rows = await captureMergeDraftRows(client, scope);
+        // The operation wrote its drafts as the user who ran it; other people's drafts in the same scripts don't hold it.
+        const mine = (list: Record<string, any>[]) => list.filter((row) => !record.createdByUserId || row.createdByUserId === record.createdByUserId);
+        const remaining = (Object.keys(rows) as (keyof MergeDraftRows)[]).some((name) => mine(rows[name] || []).length > 0);
+        if (!remaining) cleared.push(record.mergeId);
+    }
+    return cleared;
 }
 
 const SCRIPT_ENTITY_TYPES = ['script', 'screen', 'diagnosis', 'problem'] as const;

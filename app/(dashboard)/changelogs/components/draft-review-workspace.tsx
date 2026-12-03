@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useDeferredValue, useEffect, useMemo, useState, useTransition } from "react"
+import { useCallback, useDeferredValue, useEffect, useMemo, useState, useTransition } from "react"
 import { usePathname, useRouter, useSearchParams } from "next/navigation"
 import { formatDistanceToNow } from "date-fns"
 import { AlertTriangle, ArrowLeft, ArrowRight, Download, ExternalLink, Eye, MoreVertical, Search } from "lucide-react"
@@ -21,6 +21,9 @@ import { Input } from "@/components/ui/input"
 import { TablePagination } from "@/components/table-pagination"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Checkbox } from "@/components/ui/checkbox"
+import { useAppContext } from "@/contexts/app"
+import { PublishDrafts } from "@/app/(dashboard)/components/navigation/publish-drafts"
 import { cn } from "@/lib/utils"
 
 const entityLabels: Record<PendingDraftQueueEntry["entityType"], string> = {
@@ -87,6 +90,24 @@ type DraftEntryGroup = {
   id: string
   label: string
   entries: PendingDraftQueueEntry[]
+}
+
+/** Row selection for publishing / discarding only some changes. Absent when the user can't publish. */
+type DraftSelectionControls = {
+  isSelected: (entry: PendingDraftQueueEntry) => boolean
+  toggleEntries: (entries: PendingDraftQueueEntry[], checked: boolean) => void
+}
+
+const SCRIPT_CHILD_TYPES: PendingDraftQueueEntry["entityType"][] = ["screen", "diagnosis", "problem"]
+
+/** A never-published script's screens, diagnoses and problems can only be published together with it. */
+function getNewParentScriptEntryId(entry: PendingDraftQueueEntry) {
+  if (entry.source !== "draft" || !SCRIPT_CHILD_TYPES.includes(entry.entityType) || !entry.parentEntityId) return null
+  return `draft:script:${entry.parentEntityId}`
+}
+
+function isNewScriptDraft(entry: PendingDraftQueueEntry) {
+  return entry.source === "draft" && entry.entityType === "script" && entry.isUnpublished
 }
 
 function buildCsv(entries: PendingDraftQueueEntry[]) {
@@ -220,6 +241,59 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
     return Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label))
   }, [entries, meta.filters.groupBy])
 
+  // Selecting changes to publish / discard on their own. Same rule as the top bar's Publish and Discard buttons.
+  const { viewOnly } = useAppContext()
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const queryKey = searchParams?.toString() || ""
+
+  useEffect(() => {
+    setSelectedIds(new Set())
+  }, [queryKey])
+
+  const toggleEntries = useCallback(
+    (toggled: PendingDraftQueueEntry[], checked: boolean) => {
+      setSelectedIds((previous) => {
+        const next = new Set(previous)
+        toggled.forEach((entry) => {
+          if (!checked) {
+            next.delete(entry.id)
+            return
+          }
+          next.add(entry.id)
+          // Ticking a change of a never-published script ticks the script too: they can only go out together.
+          const parentId = getNewParentScriptEntryId(entry)
+          const parent = parentId ? entries.find((candidate) => candidate.id === parentId && isNewScriptDraft(candidate)) : null
+          if (parent) next.add(parent.id)
+        })
+        return next
+      })
+    },
+    [entries],
+  )
+
+  const selection: DraftSelectionControls | undefined = viewOnly
+    ? undefined
+    : { isSelected: (entry) => selectedIds.has(entry.id), toggleEntries }
+
+  const selectedEntries = useMemo(() => entries.filter((entry) => selectedIds.has(entry.id)), [entries, selectedIds])
+
+  const discardNotes = useMemo(() => {
+    const notes: string[] = []
+    selectedEntries.filter(isNewScriptDraft).forEach((script) => {
+      notes.push(`"${script.title}" has never been published: discarding it also discards all of its screens, diagnoses and problems.`)
+    })
+    const restoredKeys = selectedEntries.filter((entry) => entry.source === "pending_deletion" && entry.entityType === "data_key").length
+    if (restoredKeys) {
+      notes.push(`${restoredKeys} data key${restoredKeys === 1 ? "" : "s"} queued for deletion will be restored. Scripts already updated to stop using ${restoredKeys === 1 ? "it" : "them"} keep those changes until you discard them too.`)
+    }
+    const restored = selectedEntries.filter((entry) => entry.source === "pending_deletion" && entry.entityType !== "data_key").length
+    if (restored) notes.push(`${restored} queued deletion${restored === 1 ? "" : "s"} will be cancelled.`)
+    return notes
+  }, [selectedEntries])
+
+  const allOnPageSelected = !!entries.length && entries.every((entry) => selectedIds.has(entry.id))
+  const someOnPageSelected = entries.some((entry) => selectedIds.has(entry.id))
+
   const scriptScopedGroups = useMemo(() => groupedEntries.filter((group) => isScriptScopedGroup(group.id)), [groupedEntries])
   const standaloneGroups = useMemo(() => groupedEntries.filter((group) => !isScriptScopedGroup(group.id)), [groupedEntries])
   const shouldSplitScriptGroups = meta.filters.groupBy === "parent"
@@ -277,6 +351,16 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
 
             <div className="flex flex-wrap items-center gap-2">
               {isPending && <span className="text-xs text-muted-foreground">Updating...</span>}
+              {selection && !!entries.length && (
+                <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+                  <Checkbox
+                    checked={allOnPageSelected ? true : someOnPageSelected ? "indeterminate" : false}
+                    onCheckedChange={(checked) => toggleEntries(entries, checked === true)}
+                    aria-label="Select all changes on this page"
+                  />
+                  Select all on this page
+                </label>
+              )}
               <Button type="button" variant="outline" size="sm" onClick={exportVisibleEntries} disabled={!entries.length}>
                 <Download className="mr-2 h-4 w-4" />
                 Export
@@ -392,6 +476,7 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
                   title="Affected Scripts"
                   description="Script-scoped drafts are grouped so screen, diagnosis, and problem updates stay traceable together."
                   groups={scriptScopedGroups}
+                  selection={selection}
                 />
               )}
               {standaloneGroups.length > 0 && (
@@ -399,6 +484,7 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
                   title="Standalone Changes"
                   description="Drafts that are not naturally scoped to a script remain listed separately."
                   groups={standaloneGroups}
+                  selection={selection}
                 />
               )}
             </>
@@ -407,6 +493,7 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
               title="Pending Draft Entries"
               description={`${meta.pagination.totalEntries} queue ${meta.pagination.totalEntries === 1 ? "entry" : "entries"} found.`}
               groups={groupedEntries}
+              selection={selection}
             />
           )}
 
@@ -420,11 +507,53 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
           />
         </div>
       )}
+
+      {selection && selectedEntries.length > 0 && (
+        <div className="sticky bottom-4 z-20 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-background p-3 shadow-lg">
+          <span className="text-sm font-medium">
+            {selectedEntries.length} selected {selectedEntries.length === 1 ? "change" : "changes"}
+          </span>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())}>
+            Clear
+          </Button>
+          <div className="ml-auto flex flex-wrap gap-2">
+            <PublishDrafts
+              variant="discard"
+              selectedEntries={selectedEntries}
+              selectionNotes={discardNotes}
+              trigger={
+                <Button type="button" variant="destructive" size="sm">
+                  Discard selected
+                </Button>
+              }
+            />
+            <PublishDrafts
+              variant="publish"
+              selectedEntries={selectedEntries}
+              trigger={
+                <Button type="button" size="sm">
+                  Publish selected
+                </Button>
+              }
+            />
+          </div>
+        </div>
+      )}
     </div>
   )
 }
 
-function DraftGroupSection({ title, description, groups }: { title: string; description: string; groups: DraftEntryGroup[] }) {
+function DraftGroupSection({
+  title,
+  description,
+  groups,
+  selection,
+}: {
+  title: string
+  description: string
+  groups: DraftEntryGroup[]
+  selection?: DraftSelectionControls
+}) {
   return (
     <section className="space-y-3">
       <div>
@@ -433,15 +562,16 @@ function DraftGroupSection({ title, description, groups }: { title: string; desc
       </div>
       <div className="space-y-3">
         {groups.map((group) => (
-          <DraftGroupCard key={group.id} group={group} />
+          <DraftGroupCard key={group.id} group={group} selection={selection} />
         ))}
       </div>
     </section>
   )
 }
 
-function DraftGroupCard({ group }: { group: DraftEntryGroup }) {
+function DraftGroupCard({ group, selection }: { group: DraftEntryGroup; selection?: DraftSelectionControls }) {
   const summary = summarizeGroup(group.entries)
+  const selectedCount = selection ? group.entries.filter((entry) => selection.isSelected(entry)).length : 0
   const entityBadges = Object.entries(summary.entityCounts)
     .sort(([, a], [, b]) => b - a)
     .slice(0, 4)
@@ -450,6 +580,17 @@ function DraftGroupCard({ group }: { group: DraftEntryGroup }) {
     <details className="rounded-lg border border-border/70 bg-background/80" open>
       <summary className="cursor-pointer list-none px-4 py-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <div className="flex items-start gap-3">
+          {selection && (
+            // preventDefault keeps a click on the checkbox from also opening/closing the group
+            <span className="pt-1" onClick={(event) => event.preventDefault()}>
+              <Checkbox
+                checked={selectedCount === group.entries.length ? true : selectedCount ? "indeterminate" : false}
+                onCheckedChange={(checked) => selection.toggleEntries(group.entries, checked === true)}
+                aria-label={`Select every change in ${group.label}`}
+              />
+            </span>
+          )}
           <div className="space-y-2">
             <div>
               <div className="text-base font-semibold">{group.label}</div>
@@ -497,6 +638,7 @@ function DraftGroupCard({ group }: { group: DraftEntryGroup }) {
               )}
             </div>
           </div>
+          </div>
           {summary.latestAt && (
             <div className="text-sm text-muted-foreground">
               Latest change {formatDistanceToNow(new Date(summary.latestAt), { addSuffix: true })}
@@ -507,7 +649,7 @@ function DraftGroupCard({ group }: { group: DraftEntryGroup }) {
       <div className="border-t border-border/60">
         <div className="divide-y divide-border/60">
           {group.entries.map((entry) => (
-            <DraftEntryRow key={entry.id} entry={entry} />
+            <DraftEntryRow key={entry.id} entry={entry} selection={selection} />
           ))}
         </div>
       </div>
@@ -515,10 +657,19 @@ function DraftGroupCard({ group }: { group: DraftEntryGroup }) {
   )
 }
 
-function DraftEntryRow({ entry }: { entry: PendingDraftQueueEntry }) {
+function DraftEntryRow({ entry, selection }: { entry: PendingDraftQueueEntry; selection?: DraftSelectionControls }) {
   return (
     <div className={cn("border-l-4 px-4 py-4", actionPanelClasses[entry.action])}>
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+        {selection && (
+          <Checkbox
+            className="mt-1"
+            checked={selection.isSelected(entry)}
+            onCheckedChange={(checked) => selection.toggleEntries([entry], checked === true)}
+            aria-label={`Select ${entry.title}`}
+          />
+        )}
         <div className="min-w-0 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{entry.title}</span>
@@ -565,6 +716,7 @@ function DraftEntryRow({ entry }: { entry: PendingDraftQueueEntry }) {
               </Badge>
             ))}
           </div>
+        </div>
         </div>
         <div className="flex flex-col gap-2 lg:items-end">
           <div className="text-xs text-muted-foreground">{formatDistanceToNow(new Date(entry.createdAt), { addSuffix: true })}</div>

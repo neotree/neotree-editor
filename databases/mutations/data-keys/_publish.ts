@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 import { _saveChangeLogs, type SaveChangeLogData } from "@/databases/mutations/changelogs/_save-change-log"
 import logger from "@/lib/logger"
@@ -17,6 +18,8 @@ export async function _publishDataKeys(opts?: {
   dataVersion?: number
   allowConfidentialDowngrade?: boolean
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }) {
   const results: { success: boolean; errors?: string[]; deletedUniqueKeys?: string[]; confidentialDowngrades?: { dataKeyId: string; name: string }[] } = { success: false }
   const errors: string[] = []
@@ -36,6 +39,7 @@ export async function _publishDataKeys(opts?: {
       where: and(
         isNotNull(pendingDeletion.dataKeyId),
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
       ),
       columns: { dataKeyId: true },
       with: {
@@ -128,6 +132,7 @@ export async function _publishDataKeys(opts?: {
         and(
           or(isNotNull(pendingDeletion.dataKeyId), isNotNull(pendingDeletion.dataKeyDraftId)),
           !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+          selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
         ),
       )
 
@@ -135,7 +140,7 @@ export async function _publishDataKeys(opts?: {
     let inserts: (typeof dataKeysDrafts.$inferSelect)[] = []
 
     const res = await client.query.dataKeysDrafts.findMany({
-      where: !opts?.userId ? undefined : eq(dataKeysDrafts.createdByUserId, opts?.userId),
+      where: and(!opts?.userId ? undefined : eq(dataKeysDrafts.createdByUserId, opts?.userId), selectionWhere(dataKeysDrafts.uuid, opts?.selection?.dataKeyDraftUuids)),
     })
 
     updates = res.filter((s) => s.dataKeyId)
@@ -259,7 +264,7 @@ export async function _publishDataKeys(opts?: {
       inserts = persistedInserts
     }
 
-    await client.delete(dataKeysDrafts).where(!opts?.userId ? undefined : eq(dataKeysDrafts.createdByUserId, opts.userId))
+    await client.delete(dataKeysDrafts).where(and(!opts?.userId ? undefined : eq(dataKeysDrafts.createdByUserId, opts.userId), selectionWhere(dataKeysDrafts.uuid, opts?.selection?.dataKeyDraftUuids)))
 
     if (changeLogs.length) {
       const saveResult = await _saveChangeLogs({ data: changeLogs, client })
