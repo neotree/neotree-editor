@@ -24,6 +24,7 @@ import * as dataKeysMutations from "@/databases/mutations/data-keys"
 import * as dataKeysQueries from "@/databases/queries/data-keys"
 import { _getEditorInfo, type GetEditorInfoResults } from "@/databases/queries/editor-info"
 import { _saveChangeLog } from "@/databases/mutations/changelogs/_save-change-log"
+import { _getLinkedOptionListsStatus as getLinkedOptionListsStatus } from "@/databases/mutations/linked-option-lists"
 import { buildReleasePublishChangeLog } from "@/databases/mutations/changelogs"
 import { getScriptsWithConditionErrors, getScriptsWithFieldKeyCollisions, recomputeScriptsConditionErrors } from "./scripts"
 import { describeFieldKeyCollisionCounts } from "@/lib/field-key-collisions"
@@ -1453,6 +1454,23 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
 
       results.warnings = [...(results.warnings || []), headline, ...lines]
       results.blockingDetails = { ...(results.blockingDetails || {}), fieldKeyCollisions: keyGate }
+    }
+
+    // Linked option lists (NEOAPP-1606) that no longer match, or CDS rows added to them that have no
+    // expression yet. Worth a look before release, never blocking.
+    try {
+      const linked = await getLinkedOptionListsStatus()
+      const lines: string[] = []
+      for (const { group, lists, mismatches } of linked) {
+        if (mismatches.length) lines.push(`• "${group.name}": ${mismatches.length} of ${lists.length} lists are missing options the others have`)
+        const noExpression = lists.reduce((total, list) => total + (list.emptyExpressionOptions?.length || 0), 0)
+        if (noExpression) lines.push(`• "${group.name}": ${noExpression} CDS-suggested option${noExpression === 1 ? " has" : "s have"} no conditional expression yet`)
+      }
+      if (lines.length) {
+        results.warnings = [...(results.warnings || []), "Linked option lists need attention (see Data keys → Linked lists):", ...lines]
+      }
+    } catch (e: any) {
+      logger.error("publishData linked option lists check ERROR", e.message)
     }
 
     // NUID Search is only checked here: saving a draft never blocks, so unfinished

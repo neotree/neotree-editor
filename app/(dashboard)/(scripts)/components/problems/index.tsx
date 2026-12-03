@@ -7,6 +7,7 @@ import { useAlertModal } from '@/hooks/use-alert-modal';
 import { Loader } from '@/components/loader';
 import * as scriptsActions from '@/app/actions/scripts';
 import { ProblemsTable } from './table';
+import { LinkedListNoticeBanner } from '@/components/linked-option-lists/notice';
 
 type Props = {
     scriptId: string;
@@ -41,6 +42,8 @@ export default function Problems({ scriptId, disabled, isScriptLocked, scriptLoc
     return (
         <>
             {loading && <Loader overlay />}
+
+            <LinkedListNoticeBanner member={{ kind: 'cds_problems', scriptId }} refreshKey={problems} className="mb-4" />
 
             <ProblemsTable 
                 problems={problems}

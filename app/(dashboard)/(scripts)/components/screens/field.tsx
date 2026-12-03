@@ -44,6 +44,7 @@ import { useFieldKeyCollisions } from "@/components/field-key-collisions"
 import { useConfirmModal } from "@/hooks/use-confirm-modal"
 import { collectNewOutcomeKeyCollisions, type ConditionKey } from "@/lib/conditional-expression"
 import { ParentKeyOptionsHint } from "./parent-key-options-hint"
+import { LinkedListNoticeBanner } from "@/components/linked-option-lists/notice"
 import { fractionFieldPatch, getFractionStorageKeys } from "@/lib/fraction-data-keys"
 
 type Props = {
@@ -786,6 +787,12 @@ export function Field<P = {}>({ open, field: fieldProp, baselineField, isColumn,
                       </Select>
                     </div>
                   )}
+
+                  <LinkedListNoticeBanner
+                    member={form.getValues("screenId") && keyId ? { kind: "field_items", screenId: form.getValues("screenId"), fieldKeyId: keyId } : null}
+                    refreshKey={(baselineField?.items || []).map((item) => item?.keyId).join(",")}
+                    className="mb-3"
+                  />
 
                   <Controller
                     control={control}
