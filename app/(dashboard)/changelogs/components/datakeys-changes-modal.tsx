@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, DownloadIcon, EditIcon, XIcon } from "lucide-react";
+import { EditIcon, XIcon } from "lucide-react";
 import axios from "axios";
 import moment from "moment";
 
-import { cn } from "@/lib/utils";
 import { useAlertModal } from "@/hooks/use-alert-modal";
 import { getChangeLogs } from '@/app/actions/change-logs';
 import { ScriptField, ScriptItem } from "@/types";
@@ -18,11 +17,12 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from "@/components/ui/button";
 import { Loader } from "@/components/loader";
-import { DataVersionSummary } from "../hooks/use-changelogs-table";
-import { Card, CardContent, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { getScripts } from "@/app/actions/scripts";
 import { downloadExcel } from "@/lib/excel-export";
+import { useAppContext } from '@/contexts/app';
+import { DataVersionSummary } from "../hooks/use-changelogs-table";
 
 type Props = React.HTMLAttributes<HTMLButtonElement> & {
     entry: DataVersionSummary;
@@ -49,14 +49,16 @@ export function DataKeysChangesModal({
     const [editIndexes, setEditIndexes] = useState<number[]>([]);
 
     const { alert } = useAlertModal();
+    const { country } = useAppContext();
 
     const init = useCallback(async () => {
         try {
             setLoading(true);
 
-            const sheetData = await generateSheetData({ entry, });
+            const sheetData = await generateSheetData({ entry, country, });
             const _formData: typeof formData = sheetData.map((item, i) => [
                 { label: 'Script name', value: item.script_name, field: 'script_name', index: i, },
+                { label: 'Country', value: item.country, field: 'country', index: i, },
                 { label: 'Site', value: item.site, field: 'site', index: i, },
                 { label: 'Change type', value: item.change_type, field: 'change_type', index: i, },
                 { label: 'Field label', value: item.field_label, field: 'field_label', index: i, },
@@ -82,14 +84,13 @@ export function DataKeysChangesModal({
         } finally {
             setLoading(false);
         }
-    }, [entry, alert, setLoading]);
+    }, [entry, country, alert, setLoading]);
 
     const onDownloadExcel = useCallback(() => {
         downloadExcel([{
             name: `v${entry.dataVersion}`,
             rows: sheetData.map(item => {
                 const { 
-                    country,
                     script_id, 
                     ...row 
                 } = item;
@@ -234,8 +235,9 @@ type SheetDataItem = {
     published_by: string;
 };
 
-async function generateSheetData({ entry, }: {
+async function generateSheetData({ entry, country, }: {
     entry: Props['entry'];
+    country: string;
 }) {
     const res = await axios.get<Awaited<ReturnType<typeof getChangeLogs>>>(
         `/api/changelogs/get/${entry.dataVersion}?limit=999999`
@@ -252,7 +254,7 @@ async function generateSheetData({ entry, }: {
             const item: SheetDataItem = {
                 script_name: s.scriptTitle || '',
                 script_id: s.scriptId || '',
-                country: '',
+                country,
                 site: '',
                 form: '',
                 version_from: s.dataVersion ? `${s.dataVersion - 1 || ''}` : '',
