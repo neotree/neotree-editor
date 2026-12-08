@@ -130,6 +130,8 @@ export const DataTable = (props: DataTableProps) => {
                                 )}
 
                                 {columns.map((col) => {
+                                    const renderedCol = col.columnRenderer?.(col.name) || col.name || '';
+
                                     return (
                                         <TableHead
                                             key={col.id}
@@ -181,7 +183,7 @@ export const DataTable = (props: DataTableProps) => {
                                                                     hover:text-primary
                                                                 "
                                                             >
-                                                                {col.name || ''}
+                                                                {renderedCol}
                                                             </Button>
                                                         );
                                                 }
