@@ -2,6 +2,7 @@ namespace NodeJS {
     interface ProcessEnv {
         NODE_ENV: string;
         NEOTREE_ENV: string;
+        NEXT_PUBLIC_APP_COUNTRY: string;
         HOSTNAME: string;
         DEBUG:boolean;
         DB_LOGGING:boolean;
