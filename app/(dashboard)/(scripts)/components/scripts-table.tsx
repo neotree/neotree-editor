@@ -32,6 +32,7 @@ import { UseScriptsTableParams, useScriptsTable } from "../hooks/use-scripts-tab
 import { Separator } from "@/components/ui/separator";
 import { ScriptsTableSearch } from "./scripts-table-search";
 import { ScriptsTableFilters } from './scripts-table-filters';
+import moment from "moment";
 
 type Props = UseScriptsTableParams;
 
@@ -410,6 +411,22 @@ export function ScriptsTable(props: Props) {
                             },
                         },
                         {
+                            name: 'Created date',
+                            cellRenderer({ rowIndex, }) {
+                                const s = scriptsArr[rowIndex];
+                                if (!s) return null;
+                                return <span className="text-xs">{moment(s.createdAt).format('DD MMM YYYY HH:mm')}</span>;
+                            },
+                        },
+                        {
+                            name: 'Last modified date',
+                            cellRenderer({ rowIndex, }) {
+                                const s = scriptsArr[rowIndex];
+                                if (!s) return null;
+                                return <span className="text-xs">{moment(s.updatedAt).format('DD MMM YYYY HH:mm')}</span>;
+                            },
+                        },
+                        {
                             name: 'Action',
                             align: 'right',
                             cellClassName: 'w-10',
@@ -439,6 +456,8 @@ export function ScriptsTable(props: Props) {
                         s.description || '',
                         s.hospitalName || '',
                         s.version,
+                        '',
+                        '',
                         '',
                     ])}
                 />
