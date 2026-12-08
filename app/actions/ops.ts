@@ -1483,9 +1483,15 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         .where(draftScopeFilter(scriptsDrafts.createdByUserId)),
       dataKeysQueries._getDataKeys({ returnDraftsIfExist: true }),
     ])
+
+    const filteredNuidDraftRows: typeof nuidDraftRows = [];
+    nuidDraftRows.forEach(s => {
+      if (!s.data?.archived) filteredNuidDraftRows.push(s); // ignore archived scripts when validating nuid fields
+    });
+
     if (nuidLibrary.errors?.length) throw new Error(nuidLibrary.errors.join(", "))
     const nuidLibraryIndex = indexDataKeysById((nuidLibrary.data || []) as any)
-    const nuidErrors = collectNuidSearchPublishErrors(nuidDraftRows.map((row) => ({
+    const nuidErrors = collectNuidSearchPublishErrors(filteredNuidDraftRows.map((row) => ({
       title: row.data?.title,
       nuidSearchEnabled: row.data?.nuidSearchEnabled,
       nuidSearchFields: row.data?.nuidSearchFields,
