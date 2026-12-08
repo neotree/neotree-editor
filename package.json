@@ -124,6 +124,8 @@
         "postcss-selector-parser": "7.1.6",
         "follow-redirects": "1.16.3",
         "**/@typescript-eslint/typescript-estree/minimatch": "11.0.9",
-        "cross-spawn": "^7.1.0"
+        "cross-spawn": "^7.1.0",
+        "engine.io": "^6.6.13",
+        "ws": "^8.23.0"
     }
 }
