@@ -10,13 +10,13 @@ permissions:
 
 jobs:
   scheduled:
-    uses: neotree/security-ci/.github/workflows/scheduled-security.yml@4e70f356008729ed80de4e1f52419db842c407d6
+    uses: neotree/security-ci/.github/workflows/scheduled-security.yml@6572321f2b0aa1207e373367c3f00fc0d0fbeb6f
     permissions:
       contents: read
       security-events: write
       packages: read
     with:
-      security-ci-ref: 4e70f356008729ed80de4e1f52419db842c407d6
+      security-ci-ref: 6572321f2b0aa1207e373367c3f00fc0d0fbeb6f
       # Nightly OSV re-check of dependencies already on the default branch. Tighten as the
       # backlog clears (9.0 -> 7.0 -> 4.0); it may never be loosened above the default.
       # osv-cvss-threshold: "7.0"
