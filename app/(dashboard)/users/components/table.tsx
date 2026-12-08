@@ -29,6 +29,7 @@ import { Loader } from "@/components/loader";
 import { useSearchParams } from "@/hooks/use-search-params";
 import { useConfirmModal } from "@/hooks/use-confirm-modal";
 import { useAppContext } from "@/contexts/app";
+import { UserRolesInfoModal } from "@/components/user-roles-info-modal";
 import { UserAction } from "./action";
 import { Header } from "./header";
 import { BulkEdit } from "./bulk-edit";
@@ -240,6 +241,12 @@ export function UsersTable({
                         },
                         {
                             name: 'Role',
+                            columnRenderer: (colName) => (
+                                <div className="flex items-center gap-x-2">
+                                    {colName}
+                                    <UserRolesInfoModal />
+                                </div>
+                            ),
                         },
                         {
                             name: 'Last login date',

@@ -10,6 +10,7 @@ export type TableColumn = {
     canHide?: boolean;
     align?: 'left' | 'center' | 'right' | 'char' | 'justify';
     cellRenderer?: (cell: TableStateDataCell) => React.ReactNode;
+    columnRenderer?: (col: string) => React.ReactNode;
 };
 
 export type TableData = (number | string)[][];
