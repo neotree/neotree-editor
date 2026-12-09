@@ -9,7 +9,7 @@ on:
   merge_group:
     types: [checks_requested]
   push:
-    branches: [main, master]
+    branches: [main, master,prod]
 
 permissions:
   contents: read
