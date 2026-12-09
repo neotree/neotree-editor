@@ -14,6 +14,7 @@ import type { GetDrugsLibraryItemsResults } from "@/databases/queries/drugs-libr
 import { SelectDrug } from "../../../../components/drugs-library/select"
 
 type Props = {
+  open?: boolean;
   children: React.ReactNode | ((params: { extraProps: any }) => React.ReactNode)
   disabled?: boolean
   form: ReturnType<typeof useScreenForm>
@@ -28,9 +29,11 @@ type Props = {
     index: number
     data: DrugField
   }
+  onClose?: () => void;
 }
 
 export function Item<P = {}>({
+  open: openProp,
   children,
   item: itemProp,
   itemTypeInfo: { formKey, type },
@@ -38,9 +41,10 @@ export function Item<P = {}>({
   disabled: disabledProp,
   types = [],
   subTypes = [],
+  onClose,
   ...extraProps
 }: Props & P) {
-  const [selected, setSelected] = useState<null | DrugField>(null)
+  const [selected, setSelected] = useState<null | DrugField>(itemProp?.data || null)
   const [open, setOpen] = useState(false)
 
   const disabled = useMemo(() => !!disabledProp, [disabledProp])
@@ -72,12 +76,13 @@ export function Item<P = {}>({
   return (
     <>
       <Modal
-        open={open}
+        open={openProp || open}
         title={`Select ${formKey}`}
         trigger={typeof children === "function" ? children({ extraProps }) : children}
         onOpenChange={(open) => {
           setSelected(itemProp?.data || null)
           setOpen(open)
+          if (!open) onClose?.();
         }}
         actions={
           <>

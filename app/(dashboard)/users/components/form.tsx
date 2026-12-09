@@ -27,6 +27,7 @@ import { Loader } from "@/components/loader";
 import { cn } from "@/lib/utils";
 import { validEmailRegex } from "@/constants/email";
 import { useAppContext } from "@/contexts/app";
+import { UserRolesInfoModal } from "@/components/user-roles-info-modal";
 
 type Role = Awaited<ReturnType<typeof getRoles>>[0]['name'];
 
@@ -114,31 +115,37 @@ export function UserForm({
             {loading && <Loader overlay />}
 
             <div className="flex flex-col py-2 px-4 gap-y-4">
-                <div>
-                    <Label htmlFor="role">Role</Label>
-                    <Select
-                        value={role}
-                        required
-                        name="role"
-                        disabled={loading || viewOnly}
-                        onValueChange={value => {
-                            setValue('role', value as typeof role);
-                        }}
-                    >
-                        <SelectTrigger>
-                            <SelectValue placeholder="Filter by status" />
-                        </SelectTrigger>
-                        <SelectContent>
-                        <SelectGroup>
-                            <SelectLabel>User role</SelectLabel>
-                            {roles.map(role => (
-                                <SelectItem key={role.name} value={role.name}>
-                                    {role.description}
-                                </SelectItem>
-                            ))}
-                            </SelectGroup>
-                        </SelectContent>
-                    </Select>
+                <div className="flex gap-x-2">
+                    <div className="flex-1">
+                        <Label htmlFor="role">Role</Label>
+                        <Select
+                            value={role}
+                            required
+                            name="role"
+                            disabled={loading || viewOnly}
+                            onValueChange={value => {
+                                setValue('role', value as typeof role);
+                            }}
+                        >
+                            <SelectTrigger>
+                                <SelectValue placeholder="Filter by status" />
+                            </SelectTrigger>
+                            <SelectContent>
+                            <SelectGroup>
+                                <SelectLabel>User role</SelectLabel>
+                                {roles.map(role => (
+                                    <SelectItem key={role.name} value={role.name}>
+                                        {role.description}
+                                    </SelectItem>
+                                ))}
+                                </SelectGroup>
+                            </SelectContent>
+                        </Select>
+                    </div>
+
+                    <div className="my-auto">
+                        <UserRolesInfoModal />
+                    </div>
                 </div>
 
                 {(
