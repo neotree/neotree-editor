@@ -2120,9 +2120,9 @@
     ]
   },
   "node_modules/react-syntax-highlighter/dist/esm/async-languages/prism.js -> refractor/lang/sml.js": {
-    "id": 67987,
+    "id": 90368,
     "files": [
-      "static/chunks/react-syntax-highlighter_languages_refractor_sml.f8894d8cc677ebbf.js"
+      "static/chunks/react-syntax-highlighter_languages_refractor_sml.da2dc152a615750e.js"
     ]
   },
   "node_modules/react-syntax-highlighter/dist/esm/async-languages/prism.js -> refractor/lang/solidity.js": {
