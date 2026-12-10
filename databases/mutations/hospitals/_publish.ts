@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 import { _saveChangeLogs, type SaveChangeLogData } from "@/databases/mutations/changelogs/_save-change-log"
 import logger from "@/lib/logger"
@@ -17,6 +18,8 @@ export async function _publishHospitals(opts?: {
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const results: { success: boolean; errors?: string[] } = { success: false }
   const changeLogs: SaveChangeLogData[] = []
@@ -31,7 +34,7 @@ export async function _publishHospitals(opts?: {
     let inserts: (typeof hospitalsDrafts.$inferSelect)[] = []
 
     const res = await client.query.hospitalsDrafts.findMany({
-      where: !opts?.userId ? undefined : eq(hospitalsDrafts.createdByUserId, opts?.userId),
+      where: and(!opts?.userId ? undefined : eq(hospitalsDrafts.createdByUserId, opts?.userId), selectionWhere(hospitalsDrafts.hospitalDraftId, opts?.selection?.hospitalDraftIds)),
     })
 
     updates = res.filter((s) => s.hospitalId)
@@ -123,12 +126,13 @@ export async function _publishHospitals(opts?: {
 
     await client
       .delete(hospitalsDrafts)
-      .where(!opts?.userId ? undefined : eq(hospitalsDrafts.createdByUserId, opts.userId))
+      .where(and(!opts?.userId ? undefined : eq(hospitalsDrafts.createdByUserId, opts.userId), selectionWhere(hospitalsDrafts.hospitalDraftId, opts?.selection?.hospitalDraftIds)))
 
     let deleted = await client.query.pendingDeletion.findMany({
       where: and(
         isNotNull(pendingDeletion.hospitalId),
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
       ),
       columns: { hospitalId: true },
       with: {
@@ -204,6 +208,7 @@ export async function _publishHospitals(opts?: {
         and(
           or(isNotNull(pendingDeletion.hospitalId), isNotNull(pendingDeletion.hospitalDraftId)),
           !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+          selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
         ),
       )
 

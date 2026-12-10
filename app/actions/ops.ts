@@ -46,7 +46,9 @@ import {
   screensDrafts,
   scriptsDrafts,
 } from "@/databases/pg/schema"
-import { count, eq, isNull, sql } from "drizzle-orm"
+import { and, count, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm"
+import type { DbOrTransaction } from "@/databases/pg/db-client"
+import { parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 import { describeError } from "@/lib/server/db-errors";
 
 export type PendingDraftQueueScope = "all" | "mine"
@@ -1369,7 +1371,127 @@ export const countAllDrafts = async () => {
   }
 }
 
-export async function publishData({ scope, allowConfidentialDowngrade }: { scope: number; allowConfidentialDowngrade?: boolean }): Promise<PublishDataResponse> {
+/**
+ * Every selected change must still be queued and within reach: your own, unless an admin is acting on
+ * everyone's (userId null). Otherwise the filters would just skip it and the editor would think it went out.
+ */
+async function assertSelectionInScope(
+  selection: DraftSelection,
+  userId: string | null | undefined,
+  verb: "published" | "discarded",
+  client: DbOrTransaction = db,
+) {
+  const lists = [
+    { ids: selection.scriptDraftIds, table: scriptsDrafts, id: scriptsDrafts.scriptDraftId, owner: scriptsDrafts.createdByUserId },
+    { ids: selection.screenDraftIds, table: screensDrafts, id: screensDrafts.screenDraftId, owner: screensDrafts.createdByUserId },
+    { ids: selection.diagnosisDraftIds, table: diagnosesDrafts, id: diagnosesDrafts.diagnosisDraftId, owner: diagnosesDrafts.createdByUserId },
+    { ids: selection.problemDraftIds, table: problemsDrafts, id: problemsDrafts.problemDraftId, owner: problemsDrafts.createdByUserId },
+    { ids: selection.configKeyDraftIds, table: configKeysDrafts, id: configKeysDrafts.configKeyDraftId, owner: configKeysDrafts.createdByUserId },
+    { ids: selection.hospitalDraftIds, table: hospitalsDrafts, id: hospitalsDrafts.hospitalDraftId, owner: hospitalsDrafts.createdByUserId },
+    { ids: selection.drugsLibraryDraftIds, table: drugsLibraryDrafts, id: drugsLibraryDrafts.itemDraftId, owner: drugsLibraryDrafts.createdByUserId },
+    { ids: selection.dataKeyDraftUuids, table: dataKeysDrafts, id: dataKeysDrafts.uuid, owner: dataKeysDrafts.createdByUserId },
+    { ids: selection.pendingDeletionIds, table: pendingDeletion, id: pendingDeletion.id, owner: pendingDeletion.createdByUserId },
+  ]
+
+  let missing = 0
+  for (const list of lists) {
+    if (!list.ids.length) continue
+    const [row] = await client
+      .select({ total: count() })
+      .from(list.table as any)
+      .where(and(inArray(list.id as any, list.ids), !userId ? undefined : eq(list.owner as any, userId)))
+    missing += list.ids.length - Number(row?.total || 0)
+  }
+
+  if (missing) {
+    throw new Error(
+      `Nothing was ${verb}. ${missing === 1
+        ? "One of the selected changes is no longer in the queue, or belongs"
+        : `${missing} of the selected changes are no longer in the queue, or belong`} to someone else. Refresh the page and select again.`,
+    )
+  }
+}
+
+/**
+ * A screen, diagnosis or problem of a script that has never been published can only go out with that script:
+ * the published row needs the script to exist.
+ */
+async function assertSelectedChildrenHaveScripts(selection: DraftSelection, client: DbOrTransaction = db) {
+  const children = [
+    { ids: selection.screenDraftIds, table: screensDrafts, id: screensDrafts.screenDraftId },
+    { ids: selection.diagnosisDraftIds, table: diagnosesDrafts, id: diagnosesDrafts.diagnosisDraftId },
+    { ids: selection.problemDraftIds, table: problemsDrafts, id: problemsDrafts.problemDraftId },
+  ]
+
+  const missingScriptDraftIds = new Set<string>()
+  for (const child of children) {
+    if (!child.ids.length) continue
+    const rows = await client
+      .select({ scriptDraftId: child.table.scriptDraftId })
+      .from(child.table)
+      .where(and(inArray(child.id, child.ids), isNull(child.table.scriptId)))
+    for (const row of rows) {
+      if (row.scriptDraftId && !selection.scriptDraftIds.includes(row.scriptDraftId)) missingScriptDraftIds.add(row.scriptDraftId)
+    }
+  }
+  if (!missingScriptDraftIds.size) return
+
+  const scriptRows = await client
+    .select({ data: scriptsDrafts.data })
+    .from(scriptsDrafts)
+    .where(inArray(scriptsDrafts.scriptDraftId, Array.from(missingScriptDraftIds)))
+  const titles = scriptRows.map((row) => `• ${row.data?.title || "Untitled script"}`)
+
+  throw new Error([
+    "Nothing was published. These scripts have never been published, so their screens, diagnoses and problems can only be published together with them. Select the script as well:",
+    ...titles,
+  ].join("<br />"))
+}
+
+/**
+ * Discarding a selected draft of a script that IS published: screen, diagnosis and problem changes saved while
+ * that draft existed point at it through a cascading foreign key, so deleting it would take them along even
+ * though they were not selected. They also carry the published script's id, so unlink them from the draft and
+ * they stay queued on their own. (Children of a never-published script have no script to fall back on and do
+ * go with it; the discard dialog says so.)
+ */
+async function detachUnselectedChildrenOfPublishedScripts(selection: DraftSelection, client: DbOrTransaction) {
+  if (!selection.scriptDraftIds.length) return
+  const ofSelectedScripts = <T>(column: T) => inArray(column as any, selection.scriptDraftIds)
+
+  await client.update(screensDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(screensDrafts.scriptDraftId),
+    isNotNull(screensDrafts.scriptId),
+    selection.screenDraftIds.length ? notInArray(screensDrafts.screenDraftId, selection.screenDraftIds) : undefined,
+  ))
+  await client.update(diagnosesDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(diagnosesDrafts.scriptDraftId),
+    isNotNull(diagnosesDrafts.scriptId),
+    selection.diagnosisDraftIds.length ? notInArray(diagnosesDrafts.diagnosisDraftId, selection.diagnosisDraftIds) : undefined,
+  ))
+  await client.update(problemsDrafts).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(problemsDrafts.scriptDraftId),
+    isNotNull(problemsDrafts.scriptId),
+    selection.problemDraftIds.length ? notInArray(problemsDrafts.problemDraftId, selection.problemDraftIds) : undefined,
+  ))
+  // Queued deletions of a published script's screens, diagnoses and problems (not of the script itself).
+  await client.update(pendingDeletion).set({ scriptDraftId: null }).where(and(
+    ofSelectedScripts(pendingDeletion.scriptDraftId),
+    or(isNotNull(pendingDeletion.screenId), isNotNull(pendingDeletion.diagnosisId), isNotNull(pendingDeletion.problemId)),
+    selection.pendingDeletionIds.length ? notInArray(pendingDeletion.id, selection.pendingDeletionIds) : undefined,
+  ))
+}
+
+export async function publishData({
+  scope,
+  allowConfidentialDowngrade,
+  entryIds,
+}: {
+  scope: number
+  allowConfidentialDowngrade?: boolean
+  /** Pending draft queue entry ids to publish; omitted = everything in scope. */
+  entryIds?: string[]
+}): Promise<PublishDataResponse> {
   const results: PublishDataResponse = { success: true }
   let confidentialDowngradeDetails: { dataKeyId: string; name: string }[] | null = null
   let confidentialDowngradeErrors: string[] | null = null
@@ -1402,15 +1524,23 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
       userId = null
     }
 
+    // Publishing a selection: only the chosen drafts / queued deletions go out, the rest stay queued.
+    // Checked here to fail fast, and again inside the transaction where no other publish/discard can interleave.
+    const selection = entryIds === undefined ? undefined : parseDraftSelection(entryIds)
+    if (selection) {
+      await assertSelectionInScope(selection, userId, "published")
+      await assertSelectedChildrenHaveScripts(selection)
+    }
+
     const draftScopeFilter = <TColumn>(column: TColumn) => (!userId ? undefined : eq(column as any, userId))
     let promotedImportScriptIds: string[] = []
     const publishScriptIds = new Set<string>()
     try {
       const draftRows = await Promise.all([
-        db.select({ scriptId: scriptsDrafts.scriptId, scriptDraftId: scriptsDrafts.scriptDraftId }).from(scriptsDrafts).where(draftScopeFilter(scriptsDrafts.createdByUserId)),
-        db.select({ scriptId: screensDrafts.scriptId, scriptDraftId: screensDrafts.scriptDraftId }).from(screensDrafts).where(draftScopeFilter(screensDrafts.createdByUserId)),
-        db.select({ scriptId: diagnosesDrafts.scriptId, scriptDraftId: diagnosesDrafts.scriptDraftId }).from(diagnosesDrafts).where(draftScopeFilter(diagnosesDrafts.createdByUserId)),
-        db.select({ scriptId: problemsDrafts.scriptId, scriptDraftId: problemsDrafts.scriptDraftId }).from(problemsDrafts).where(draftScopeFilter(problemsDrafts.createdByUserId)),
+        db.select({ scriptId: scriptsDrafts.scriptId, scriptDraftId: scriptsDrafts.scriptDraftId }).from(scriptsDrafts).where(and(draftScopeFilter(scriptsDrafts.createdByUserId), selectionWhere(scriptsDrafts.scriptDraftId, selection?.scriptDraftIds))),
+        db.select({ scriptId: screensDrafts.scriptId, scriptDraftId: screensDrafts.scriptDraftId }).from(screensDrafts).where(and(draftScopeFilter(screensDrafts.createdByUserId), selectionWhere(screensDrafts.screenDraftId, selection?.screenDraftIds))),
+        db.select({ scriptId: diagnosesDrafts.scriptId, scriptDraftId: diagnosesDrafts.scriptDraftId }).from(diagnosesDrafts).where(and(draftScopeFilter(diagnosesDrafts.createdByUserId), selectionWhere(diagnosesDrafts.diagnosisDraftId, selection?.diagnosisDraftIds))),
+        db.select({ scriptId: problemsDrafts.scriptId, scriptDraftId: problemsDrafts.scriptDraftId }).from(problemsDrafts).where(and(draftScopeFilter(problemsDrafts.createdByUserId), selectionWhere(problemsDrafts.problemDraftId, selection?.problemDraftIds))),
       ])
       for (const rows of draftRows) {
         for (const row of rows) {
@@ -1464,7 +1594,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
       db
         .select({ data: scriptsDrafts.data })
         .from(scriptsDrafts)
-        .where(draftScopeFilter(scriptsDrafts.createdByUserId)),
+        .where(and(draftScopeFilter(scriptsDrafts.createdByUserId), selectionWhere(scriptsDrafts.scriptDraftId, selection?.scriptDraftIds))),
       dataKeysQueries._getDataKeys({ returnDraftsIfExist: true }),
     ])
 
@@ -1527,10 +1657,20 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
 
       const nextDataVersion = Number(editor.dataVersion) + 1
 
+      // Re-checked under the content write lock: a publish/discard that finished meanwhile may have taken
+      // some of the selected changes, and they must not silently drop out of this release.
+      let dataKeyOperationsQueuedBefore: Map<string, number> | undefined
+      if (selection) {
+        await assertSelectionInScope(selection, userId, "published", tx)
+        await assertSelectedChildrenHaveScripts(selection, tx)
+        dataKeyOperationsQueuedBefore = await dataKeysMutations._countDataKeyOperationQueue({ userId, client: tx })
+      }
+
       const publishConfigKeys = await configKeysMutations._publishConfigKeys({
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishConfigKeys.success) throw new Error(publishConfigKeys.errors?.join(", ") || "Failed to publish config keys")
@@ -1539,6 +1679,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishHospitals.success) throw new Error(publishHospitals.errors?.join(", ") || "Failed to publish hospitals")
@@ -1547,6 +1688,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishDrugsLibraryItems.success) throw new Error(publishDrugsLibraryItems.errors?.join(", ") || "Failed to publish drugs library items")
@@ -1556,6 +1698,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         publisherUserId,
         dataVersion: nextDataVersion,
         allowConfidentialDowngrade,
+        selection,
         client: tx,
       })
       if (!publishDataKeys.success) {
@@ -1570,6 +1713,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishScripts.success) throw new Error(publishScripts.errors?.join(", ") || "Failed to publish scripts")
@@ -1578,6 +1722,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishScreens.success) throw new Error(publishScreens.errors?.join(", ") || "Failed to publish screens")
@@ -1586,6 +1731,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishDiagnoses.success) throw new Error(publishDiagnoses.errors?.join(", ") || "Failed to publish diagnoses")
@@ -1594,6 +1740,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         publisherUserId,
         dataVersion: nextDataVersion,
+        selection,
         client: tx,
       })
       if (!publishProblems.success) throw new Error(publishProblems.errors?.join(", ") || "Failed to publish problems")
@@ -1616,6 +1763,7 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
       const processPendingDeletion = await _processPendingDeletion({
         userId,
         publisherUserId: publisherUserId || undefined,
+        pendingDeletionIds: selection?.pendingDeletionIds,
         client: tx,
       })
       if (!processPendingDeletion.success) throw new Error(processPendingDeletion.errors?.join(", ") || "Failed to publish pending deletions")
@@ -1632,6 +1780,8 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         userId,
         actorUserId: publisherUserId,
         dataVersion: nextDataVersion,
+        onlyIfCleared: !!selection,
+        queuedBefore: dataKeyOperationsQueuedBefore,
         client: tx,
       })
 
@@ -1668,7 +1818,14 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
   }
 }
 
-export async function discardDrafts({ scope }: { scope: number }) {
+export async function discardDrafts({
+  scope,
+  entryIds,
+}: {
+  scope: number
+  /** Pending draft queue entry ids to discard; omitted = everything in scope. */
+  entryIds?: string[]
+}) {
   const results: { success: boolean; errors?: string[] } = { success: true }
   try {
     const session = await isAllowed(["delete_config_keys", "delete_scripts", "delete_diagnoses", "delete_problems", "delete_screens"])
@@ -1689,15 +1846,20 @@ export async function discardDrafts({ scope }: { scope: number }) {
       userId = undefined
     }
 
+    // Discarding a selection: only the chosen drafts / queued deletions go, the rest stay queued.
+    // (A never-published script draft takes its screens, diagnoses and problems with it.)
+    const selection = entryIds === undefined ? undefined : parseDraftSelection(entryIds)
+    if (selection) await assertSelectionInScope(selection, userId, "discarded")
+
     const byUser = <TColumn>(column: TColumn) => (!userId ? undefined : eq(column as any, userId))
 
     const affectedScriptIds = new Set<string>()
     try {
       const draftScriptRows = await Promise.all([
-        db.select({ scriptId: scriptsDrafts.scriptId }).from(scriptsDrafts).where(byUser(scriptsDrafts.createdByUserId)),
-        db.select({ scriptId: screensDrafts.scriptId }).from(screensDrafts).where(byUser(screensDrafts.createdByUserId)),
-        db.select({ scriptId: diagnosesDrafts.scriptId }).from(diagnosesDrafts).where(byUser(diagnosesDrafts.createdByUserId)),
-        db.select({ scriptId: problemsDrafts.scriptId }).from(problemsDrafts).where(byUser(problemsDrafts.createdByUserId)),
+        db.select({ scriptId: scriptsDrafts.scriptId }).from(scriptsDrafts).where(and(byUser(scriptsDrafts.createdByUserId), selectionWhere(scriptsDrafts.scriptDraftId, selection?.scriptDraftIds))),
+        db.select({ scriptId: screensDrafts.scriptId }).from(screensDrafts).where(and(byUser(screensDrafts.createdByUserId), selectionWhere(screensDrafts.screenDraftId, selection?.screenDraftIds))),
+        db.select({ scriptId: diagnosesDrafts.scriptId }).from(diagnosesDrafts).where(and(byUser(diagnosesDrafts.createdByUserId), selectionWhere(diagnosesDrafts.diagnosisDraftId, selection?.diagnosisDraftIds))),
+        db.select({ scriptId: problemsDrafts.scriptId }).from(problemsDrafts).where(and(byUser(problemsDrafts.createdByUserId), selectionWhere(problemsDrafts.problemDraftId, selection?.problemDraftIds))),
       ])
       for (const rows of draftScriptRows) for (const r of rows) if (r?.scriptId) affectedScriptIds.add(`${r.scriptId}`)
     } catch (e: any) {
@@ -1705,22 +1867,28 @@ export async function discardDrafts({ scope }: { scope: number }) {
     }
 
     await runContentTransaction({ label: await describeWriter('a discard of unpublished changes', session?.user?.userId) }, async (tx) => {
-      await tx.delete(configKeysDrafts).where(byUser(configKeysDrafts.createdByUserId))
-      await tx.delete(hospitalsDrafts).where(byUser(hospitalsDrafts.createdByUserId))
-      await tx.delete(drugsLibraryDrafts).where(byUser(drugsLibraryDrafts.createdByUserId))
-      await tx.delete(dataKeysDrafts).where(byUser(dataKeysDrafts.createdByUserId))
-      await tx.delete(scriptsDrafts).where(byUser(scriptsDrafts.createdByUserId))
-      await tx.delete(screensDrafts).where(byUser(screensDrafts.createdByUserId))
-      await tx.delete(diagnosesDrafts).where(byUser(diagnosesDrafts.createdByUserId))
-      await tx.delete(problemsDrafts).where(byUser(problemsDrafts.createdByUserId))
+      if (selection) {
+        // Re-checked under the content write lock (see publishData).
+        await assertSelectionInScope(selection, userId, "discarded", tx)
+        await detachUnselectedChildrenOfPublishedScripts(selection, tx)
+      }
 
-      const clearPendingDeletion = await _clearPendingDeletion({ userId, client: tx })
+      await tx.delete(configKeysDrafts).where(and(byUser(configKeysDrafts.createdByUserId), selectionWhere(configKeysDrafts.configKeyDraftId, selection?.configKeyDraftIds)))
+      await tx.delete(hospitalsDrafts).where(and(byUser(hospitalsDrafts.createdByUserId), selectionWhere(hospitalsDrafts.hospitalDraftId, selection?.hospitalDraftIds)))
+      await tx.delete(drugsLibraryDrafts).where(and(byUser(drugsLibraryDrafts.createdByUserId), selectionWhere(drugsLibraryDrafts.itemDraftId, selection?.drugsLibraryDraftIds)))
+      await tx.delete(dataKeysDrafts).where(and(byUser(dataKeysDrafts.createdByUserId), selectionWhere(dataKeysDrafts.uuid, selection?.dataKeyDraftUuids)))
+      await tx.delete(scriptsDrafts).where(and(byUser(scriptsDrafts.createdByUserId), selectionWhere(scriptsDrafts.scriptDraftId, selection?.scriptDraftIds)))
+      await tx.delete(screensDrafts).where(and(byUser(screensDrafts.createdByUserId), selectionWhere(screensDrafts.screenDraftId, selection?.screenDraftIds)))
+      await tx.delete(diagnosesDrafts).where(and(byUser(diagnosesDrafts.createdByUserId), selectionWhere(diagnosesDrafts.diagnosisDraftId, selection?.diagnosisDraftIds)))
+      await tx.delete(problemsDrafts).where(and(byUser(problemsDrafts.createdByUserId), selectionWhere(problemsDrafts.problemDraftId, selection?.problemDraftIds)))
+
+      const clearPendingDeletion = await _clearPendingDeletion({ userId, pendingDeletionIds: selection?.pendingDeletionIds, client: tx })
       if (!clearPendingDeletion.success) {
         throw new Error(clearPendingDeletion.errors?.join(", ") || "Failed to clear queued deletions")
       }
 
       // Their drafts are gone, so data key operations that made them never happened.
-      await dataKeysMutations._settleDataKeyOperations({ outcome: "discarded", userId, client: tx })
+      await dataKeysMutations._settleDataKeyOperations({ outcome: "discarded", userId, onlyIfCleared: !!selection, client: tx })
       // An import whose drafts were all discarded is forgotten; the previous import stays the base.
       await _settlePendingScriptImports({ outcome: "discarded", client: tx })
     })

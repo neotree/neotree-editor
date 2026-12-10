@@ -6,6 +6,7 @@ import { configKeys, dataKeys, diagnoses, problems, drugsLibrary, pendingDeletio
 import logger from "@/lib/logger";
 import socket from "@/lib/socket";
 import { describeError } from "@/lib/server/db-errors";
+import { selectionWhere } from "@/lib/draft-selection";
 import { _removeScreenReferencesFromReviews } from "@/databases/mutations/scripts/_review_references";
 
 export async function _clearPendingDeletion(params?: {
@@ -13,6 +14,8 @@ export async function _clearPendingDeletion(params?: {
     broadcastAction?: boolean;
     userId?: string | null;
     client?: DbOrTransaction;
+    /** Only these nt_pending_deletion rows (publishing or discarding a selection); omitted = all in scope. */
+    pendingDeletionIds?: number[];
 }): Promise<{ success: boolean; errors?: string[]; }> {
     try {
         const { items, broadcastAction, } = { ...params };
@@ -31,6 +34,7 @@ export async function _clearPendingDeletion(params?: {
             items === 'diagnoses' ? isNotNull(pendingDeletion.diagnosisId) : undefined,
             items === 'problems' ? isNotNull(pendingDeletion.problemId) : undefined,
             !params?.userId ? undefined : eq(pendingDeletion.createdByUserId, params.userId),
+            selectionWhere(pendingDeletion.id, params?.pendingDeletionIds),
         ];
 
         await executor.delete(pendingDeletion).where(!where.length ? undefined : and(...where));
@@ -50,6 +54,8 @@ export async function _processPendingDeletion(params?: {
     userId?: string | null;
     publisherUserId?: string | null;
     client?: DbOrTransaction;
+    /** Only these nt_pending_deletion rows (publishing a selection); omitted = all in scope. */
+    pendingDeletionIds?: number[];
 }): Promise<{ success: boolean; errors?: string[]; }> {
     try {
         const { items, } = { ...params };
@@ -60,9 +66,10 @@ export async function _processPendingDeletion(params?: {
         // so "publish my changes" also applied every other user's queued script deletions.
         const wants = (kind: NonNullable<typeof items>) => !items || items === kind;
         const byUser = !params?.userId ? undefined : eq(pendingDeletion.createdByUserId, params.userId);
+        const selected = selectionWhere(pendingDeletion.id, params?.pendingDeletionIds);
         const rowsFor = (kind: NonNullable<typeof items>, where: ReturnType<typeof and>) => !wants(kind)
             ? Promise.resolve([] as (typeof pendingDeletion.$inferSelect)[])
-            : executor.query.pendingDeletion.findMany({ where: and(where, byUser) });
+            : executor.query.pendingDeletion.findMany({ where: and(where, byUser, selected) });
 
         const _configKeys = await rowsFor('configKeys', isNotNull(pendingDeletion.configKeyId));
 

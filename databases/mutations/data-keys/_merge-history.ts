@@ -12,7 +12,9 @@ import {
     captureMergeDraftRows,
     restoreMergeDraftRows,
     sameMergeDraftRows,
+    type MergeDraftRows,
     type MergeSnapshot,
+    type MergeSnapshotScope,
 } from './_merge-snapshot';
 import { describeError } from '@/lib/server/db-errors';
 
@@ -94,6 +96,8 @@ export async function _settleDataKeyOperations({
     userId,
     actorUserId,
     dataVersion,
+    onlyIfCleared,
+    queuedBefore,
     client,
 }: {
     outcome: 'published' | 'discarded';
@@ -102,6 +106,18 @@ export async function _settleDataKeyOperations({
     actorUserId?: string | null;
     /** The release the drafts went out in (published only). */
     dataVersion?: number | null;
+    /**
+     * Publishing or discarding a selection: settle only the operations none of whose drafts or queued
+     * deletions are left. The others keep their snapshot and stay revertible.
+     */
+    onlyIfCleared?: boolean;
+    /**
+     * Publishing a selection: how much of each operation was queued before this release
+     * (_countDataKeyOperationQueue, taken in the same transaction before anything was published). An
+     * operation that is not cleared but lost drafts went out in part: this release is recorded on it, so it
+     * is settled as published later, even if its last drafts are discarded.
+     */
+    queuedBefore?: Map<string, number>;
     client: DbOrTransaction;
 }) {
     if (!(await hasOperationHistory(client))) {
@@ -110,20 +126,128 @@ export async function _settleDataKeyOperations({
     }
 
     const now = new Date();
-    const scope = and(
+    const applied = and(
         eq(dataKeyMerges.status, 'applied'),
         userId ? eq(dataKeyMerges.createdByUserId, userId) : undefined,
     );
+    let scope = applied;
 
-    if (outcome === 'published' && dataVersion != null) {
-        await tagReleaseChangeLogs({ where: scope, dataVersion, client });
+    if (onlyIfCleared) {
+        const queued = await operationQueueCounts({ where: applied, client });
+
+        if (outcome === 'published' && dataVersion != null && queuedBefore) {
+            const partly = Array.from(queued.entries())
+                .filter(([mergeId, left]) => left > 0 && left < (queuedBefore.get(mergeId) ?? 0))
+                .map(([mergeId]) => mergeId);
+            if (partly.length) await recordPartialRelease({ mergeIds: partly, dataVersion, actorUserId, at: now, client });
+        }
+
+        const cleared = Array.from(queued.entries()).filter(([, left]) => left === 0).map(([mergeId]) => mergeId);
+        if (!cleared.length) return;
+        scope = and(scope, inArray(dataKeyMerges.mergeId, cleared));
     }
 
-    await client.update(dataKeyMerges)
-        .set(outcome === 'published'
-            ? { status: 'published', publishedAt: now, publishedByUserId: actorUserId || null, publishedDataVersion: dataVersion ?? null, snapshot: {} }
-            : { status: 'discarded', discardedAt: now, snapshot: {} })
+    if (outcome === 'published') {
+        if (dataVersion != null) await tagReleaseChangeLogs({ where: scope, dataVersion, client });
+        await client.update(dataKeyMerges)
+            .set({ status: 'published', publishedAt: now, publishedByUserId: actorUserId || null, publishedDataVersion: dataVersion ?? null, snapshot: {} })
+            .where(scope);
+        return;
+    }
+
+    // Discarding the rest of an operation that already went out in part does not undo that release: it
+    // is settled as published in the last release that carried some of it.
+    const settling = await client
+        .select({ mergeId: dataKeyMerges.mergeId, snapshot: dataKeyMerges.snapshot })
+        .from(dataKeyMerges)
         .where(scope);
+    for (const operation of settling) {
+        const releases = partialReleasesOf(operation.snapshot);
+        const last = releases[releases.length - 1];
+        await client.update(dataKeyMerges)
+            .set(last
+                ? { status: 'published', publishedAt: new Date(last.at), publishedByUserId: last.userId, publishedDataVersion: last.dataVersion, snapshot: {} }
+                : { status: 'discarded', discardedAt: now, snapshot: {} })
+            .where(eq(dataKeyMerges.mergeId, operation.mergeId));
+    }
+}
+
+type PartialRelease = { dataVersion: number; userId: string | null; at: string };
+
+function partialReleasesOf(snapshot: unknown): PartialRelease[] {
+    const releases = asObject(snapshot)?.partialReleases;
+    return Array.isArray(releases) ? releases : [];
+}
+
+/** Notes on each operation that this release carried part of it, and names it in this release's changelog. */
+async function recordPartialRelease({
+    mergeIds,
+    dataVersion,
+    actorUserId,
+    at,
+    client,
+}: {
+    mergeIds: string[];
+    dataVersion: number;
+    actorUserId?: string | null;
+    at: Date;
+    client: DbOrTransaction;
+}) {
+    const where = inArray(dataKeyMerges.mergeId, mergeIds);
+    await tagReleaseChangeLogs({ where: and(where), dataVersion, client });
+
+    const operations = await client.select({ mergeId: dataKeyMerges.mergeId, snapshot: dataKeyMerges.snapshot }).from(dataKeyMerges).where(where);
+    for (const operation of operations) {
+        const snapshot = asObject(operation.snapshot);
+        const partialReleases: PartialRelease[] = [
+            ...partialReleasesOf(snapshot),
+            { dataVersion, userId: actorUserId || null, at: at.toISOString() },
+        ];
+        await client.update(dataKeyMerges)
+            .set({ snapshot: { ...snapshot, partialReleases } })
+            .where(eq(dataKeyMerges.mergeId, operation.mergeId));
+    }
+}
+
+/**
+ * How many of each applied operation's drafts and queued deletions are still in the queue. Taken before a
+ * selective publish so the settle step can tell which operations went out in part.
+ */
+export async function _countDataKeyOperationQueue({ userId, client }: { userId?: string | null; client: DbOrTransaction }) {
+    if (!(await hasOperationHistory(client))) return new Map<string, number>();
+    return operationQueueCounts({
+        where: and(eq(dataKeyMerges.status, 'applied'), userId ? eq(dataKeyMerges.createdByUserId, userId) : undefined),
+        client,
+    });
+}
+
+/** For each applied operation: how many of its drafts and queued deletions remain (0 = cleared). */
+async function operationQueueCounts({ where, client }: { where: ReturnType<typeof and>; client: DbOrTransaction }) {
+    const records = await client
+        .select({
+            mergeId: dataKeyMerges.mergeId,
+            createdByUserId: dataKeyMerges.createdByUserId,
+            scriptIds: dataKeyMerges.scriptIds,
+            snapshot: dataKeyMerges.snapshot,
+        })
+        .from(dataKeyMerges)
+        .where(where);
+
+    const counts = new Map<string, number>();
+    for (const record of records) {
+        const recorded = asObject(record.snapshot)?.scope as Partial<MergeSnapshotScope> | undefined;
+        const scope: MergeSnapshotScope = {
+            scriptIds: recorded?.scriptIds || asObject(record.scriptIds) || [],
+            dataKeyIds: recorded?.dataKeyIds || [],
+            dataKeyUniqueKeys: recorded?.dataKeyUniqueKeys || [],
+        };
+        const rows = await captureMergeDraftRows(client, scope);
+        // The operation wrote its drafts as the user who ran it; other people's drafts in the same scripts don't hold it.
+        const mine = (list: Record<string, any>[]) => list.filter((row) => !record.createdByUserId || row.createdByUserId === record.createdByUserId);
+        const remaining = (Object.keys(rows) as (keyof MergeDraftRows)[]).reduce((total, name) => total + mine(rows[name] || []).length, 0);
+        counts.set(record.mergeId, remaining);
+    }
+    return counts;
 }
 
 const SCRIPT_ENTITY_TYPES = ['script', 'screen', 'diagnosis', 'problem'] as const;
