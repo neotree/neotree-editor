@@ -32,6 +32,7 @@ import { collectNuidSearchPublishErrors } from "@/lib/nuid-search/fields"
 import { planNuidSearchRelinks, summariseNuidRelinkPlan } from "@/lib/server/nuid-relink"
 import type { NuidSearchPublishDetails } from "@/lib/publish-data"
 import { indexDataKeysById } from "@/lib/nuid-search/resolve"
+import { buildDataContract, describeContractDiff, diffDataContracts, toDataContractWarning } from "@/lib/data-contract"
 import db from "@/databases/pg/drizzle"
 import { describeWriter, runContentTransaction } from "@/lib/server/content-write-lock"
 import {
@@ -1369,7 +1370,9 @@ export const countAllDrafts = async () => {
   }
 }
 
-export async function publishData({ scope, allowConfidentialDowngrade }: { scope: number; allowConfidentialDowngrade?: boolean }): Promise<PublishDataResponse> {
+type PublishDataOptions = { scope: number; allowConfidentialDowngrade?: boolean; allowDataContractChanges?: boolean }
+
+export async function publishData({ scope, allowConfidentialDowngrade, allowDataContractChanges }: PublishDataOptions): Promise<PublishDataResponse> {
   const results: PublishDataResponse = { success: true }
   let confidentialDowngradeDetails: { dataKeyId: string; name: string }[] | null = null
   let confidentialDowngradeErrors: string[] | null = null
@@ -1514,6 +1517,25 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
         "Nothing was published. These NUID Search fields can't be used by the app. Fix them on the script's NUID Search page, then publish again:",
         ...top,
       ].join("<br />"))
+    }
+
+    // Data contract: compare the data the app would produce before and after this
+    // publish. Removed keys, changed types and removed options break sessions
+    // already on devices and the data pipeline that reads them.
+    const [liveScreens, nextScreens] = await Promise.all([
+      scriptsQueries._getScreens({ scriptsIds: publishScope, returnDraftsIfExist: false }),
+      scriptsQueries._getScreens({ scriptsIds: publishScope, returnDraftsIfExist: true }),
+    ])
+    const contractChanges = diffDataContracts(buildDataContract(liveScreens.data), buildDataContract(nextScreens.data))
+    const titles = new Map(nextScreens.data.concat(liveScreens.data).map((s) => [s.scriptId, s.scriptTitle]))
+    const dataContract = toDataContractWarning(contractChanges, (id) => titles.get(id))
+    // Stop before publishing so the publisher can cancel, discard or confirm (allowDataContractChanges).
+    // (Set on `results`: the finally block below returns it, overriding any other return value.)
+    if (dataContract && !allowDataContractChanges) {
+      results.success = false
+      results.errors = describeContractDiff(contractChanges, (id) => titles.get(id))
+      results.blockingDetails = { dataContract }
+      return results
     }
 
     await runContentTransaction({ label: await describeWriter('a publish', publisherUserId) }, async (tx) => {
