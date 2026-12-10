@@ -13,6 +13,8 @@ import { useAppContext } from "@/contexts/app"
 import { useContentViewOnly } from "@/hooks/use-content-lock"
 import { defaultPreferences } from "@/constants"
 import { useIsLocked } from "@/hooks/use-is-locked"
+import { dataContractAlert } from "@/components/data-contract-alert"
+import { revertScreenDraft } from "@/app/actions/scripts"
 import type { ScriptType } from "@/databases/queries/scripts"
 
 export type UseScreenFormParams = {
@@ -173,6 +175,27 @@ export function useScreenForm({ formData, scriptId, script }: UseScreenFormParam
       // Saved: the current values are the new baseline (no longer "unsaved").
       form.reset(form.getValues())
       router.refresh()
+      if (res.dataContract) {
+        alert({
+          ...dataContractAlert(res.dataContract, res.warnings, { canUndo: !isNewScreen }),
+          onClose: () => router.push(scriptPageHref),
+          onAction: async () => {
+            const undo = await revertScreenDraft({ screenId })
+            if (undo.errors?.length) {
+              alert({ variant: "error", title: "Error", message: undo.errors.join(", ") })
+              return
+            }
+            router.refresh()
+            alert({
+              variant: "success",
+              message: "Changes to this screen were undone. It is back to its published version.",
+              onClose: () => router.push(scriptPageHref),
+            })
+          },
+        })
+        return
+      }
+
       alert({
         variant: res.warnings?.length ? "info" : "success",
         title: res.warnings?.length ? "Screen draft saved with warnings" : undefined,

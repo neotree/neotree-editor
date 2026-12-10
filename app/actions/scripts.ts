@@ -34,6 +34,12 @@ import { syncScriptConditionReferences } from "@/lib/data-key-condition-sync";
 import { _getSiteApiKey, } from '@/databases/queries/sites';
 import logger from "@/lib/logger";
 import {
+    buildDataContract,
+    diffDataContracts,
+    toDataContractWarning,
+    type DataContractWarning,
+} from "@/lib/data-contract";
+import {
     ContentWriteBusyError,
     describeWriter,
     IMPORT_WRITE_WAIT_MS,
@@ -297,6 +303,38 @@ async function checkEditorSaveConflicts(
 }
 
 /**
+ * Data contract check on save: compares each affected script as devices have it
+ * (published) with the same script after this save, so the editor learns that a
+ * change (e.g. required → optional, key removed) alters collected data while it
+ * is still a draft. Warns only; never blocks or fails the save.
+ */
+async function dataContractSaveWarnings(incoming: any[]): Promise<DataContractWarning | undefined> {
+    try {
+        const ids = new Set(incoming.map((s) => s?.screenId).filter(Boolean));
+        const live = ids.size ? await queries._getScreens({ screensIds: [...ids], returnDraftsIfExist: false }) : null;
+        const scriptsIds = [...new Set([...incoming, ...(live?.data || [])].map((s) => s?.scriptId).filter(Boolean))];
+        if (!scriptsIds.length) return undefined;
+
+        const published = await queries._getScreens({ scriptsIds, returnDraftsIfExist: false });
+        if (published.errors?.length) return undefined;
+
+        // Merge over the published screen: some callers send partial screens (e.g. reorder sends only positions).
+        const byId = new Map(incoming.map((s) => [s?.screenId, s]));
+        const after = [
+            ...published.data.map((s) => ({ ...s, ...byId.get(s.screenId) })),
+            ...incoming.filter((s) => !published.data.some((p) => p.screenId === s?.screenId)),
+        ];
+
+        const titles = new Map(published.data.map((s) => [s.scriptId, s.scriptTitle]));
+        const diff = diffDataContracts(buildDataContract(published.data), buildDataContract(after));
+        return toDataContractWarning(diff, (id) => titles.get(id));
+    } catch (e: any) {
+        logger.error("dataContractSaveWarnings ERROR", e.message);
+        return undefined;
+    }
+}
+
+/**
  * Shared screen save implementation. `collisionBaseline` is deliberately an
  * internal second argument: ordinary editor requests must always load their
  * baseline from persistence, while trusted copy/import flows can carry the
@@ -341,7 +379,11 @@ async function saveScreensInternal(
         // Skip when running inside a caller-managed transaction (params.client):
         // the write isn't committed yet, so a recompute here would read stale
         // data. The caller is responsible for recomputing once it commits.
-        if (res?.success !== false && !params?.client) void recomputeScriptsConditionErrors(affectedScriptIds);
+        if (res?.success !== false && !params?.client) {
+            void recomputeScriptsConditionErrors(affectedScriptIds);
+            const dataContract = await dataContractSaveWarnings(incoming);
+            if (dataContract) return { ...res, dataContract };
+        }
         return res;
     } catch (e: any) {
         logger.error('getSys ERROR', e.message);
@@ -350,6 +392,32 @@ async function saveScreensInternal(
 }
 
 export const saveScreens: typeof mutations._saveScreens = async params => saveScreensInternal(params);
+
+/**
+ * Undo the signed-in user's draft of one screen, so it goes back to its published
+ * version. Offered after a save that changes data devices already collect.
+ */
+type RevertScreenDraftResponse = { success: boolean; errors?: string[] };
+
+export async function revertScreenDraft({ screenId }: { screenId: string }): Promise<RevertScreenDraftResponse> {
+    try {
+        const session = await isAllowed(["update_screens"]);
+        const userId = session.user?.userId;
+        if (!userId || !screenId) throw new Error("Nothing to undo");
+
+        const removed = await db
+            .delete(screensDrafts)
+            .where(and(eq(screensDrafts.screenId, screenId), eq(screensDrafts.createdByUserId, userId)))
+            .returning({ scriptId: screensDrafts.scriptId });
+        if (!removed.length) throw new Error("There are no draft changes of yours on this screen to undo");
+
+        void recomputeScriptsConditionErrors(removed.map((r) => r.scriptId));
+        return { success: true };
+    } catch (e: any) {
+        logger.error("revertScreenDraft ERROR", e.message);
+        return { success: false, errors: [describeError(e)] };
+    }
+}
 
 // DIAGNOSES
 export const countDiagnoses: typeof queries._countDiagnoses = async (...args) => {
