@@ -9,6 +9,7 @@ import socket from '@/lib/socket';
 import { _getDataKeys, _getDataKeysRefs } from '@/databases/queries/data-keys';
 import { normalizeIncomingDataKeyPatch, rebaseDataKeyOptions } from '@/lib/data-key-save';
 import { validateDataKeyOptionsAddition } from '@/lib/data-key-children';
+import { normalizeDataKeyType } from '@/lib/data-key-types';
 import { isNuidManagedDataKey, NUID_MANAGED } from '@/lib/nuid-search';
 import {
     FRACTION_DENOMINATOR_SUFFIX,
@@ -44,9 +45,10 @@ import { describeError } from '@/lib/server/db-errors';
 export type SaveDataKeysData = Partial<typeof dataKeys.$inferSelect> & {
     deletedUniqueKeys?: string[];
     /**
-     * Unlinked child uniqueKey -> fellow child uniqueKey that replaces it in
-     * screens owned by this data key. Replacements must be present in the saved
-     * `options` array; unmapped unlinked children are removed from owned screens.
+     * Unlinked child uniqueKey -> the key that replaces it in the questions owned by
+     * this data key. Any key of the same type from the library; it must be in the saved
+     * `options` array (the editor puts it where the removed option was). Unmapped
+     * unlinked children are removed from the owned questions.
      */
     optionReplacements?: Record<string, string>;
     /**
@@ -212,10 +214,10 @@ async function buildOptionUnlinkPlan({
             throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is also being unlinked.`);
         }
         if (!options.has(replacementKey)) {
-            throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is not a fellow child option of this data key.`);
+            throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is not in this data key's options.`);
         }
-        const removedType = `${removed?.dataType || ''}`.trim().toLowerCase();
-        const replacementType = `${replacement.dataType || ''}`.trim().toLowerCase();
+        const removedType = normalizeDataKeyType(removed?.dataType);
+        const replacementType = normalizeDataKeyType(replacement.dataType);
         if (removed && removedType !== replacementType) {
             throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it uses a different data type.`);
         }
@@ -475,6 +477,7 @@ async function saveDataKeysNow({
                             normalizedItem.options = rebaseDataKeyOptions({
                                 incoming: normalizedItem.options,
                                 base: baseOptions,
+                                replacements: optionReplacements,
                                 current: ((draft ? draft.data?.options : published?.options) || []) as string[],
                             });
                         }
@@ -786,7 +789,13 @@ async function saveDataKeysNow({
 
             const parent = byUniqueKey.get(parentKeys[0]);
             const parentTitle = parent?.name || parent?.label || parentKeys[0] || 'data key';
-            const unlinkedCount = uniqueValues(unlinkItems.flatMap((item) => item.deletedUniqueKeys || [])).length;
+            const unlinkedKeys = uniqueValues(unlinkItems.flatMap((item) => item.deletedUniqueKeys || []));
+            const replacedCount = unlinkedKeys.filter((key) => unlinkItems.some((item) => `${item.optionReplacements?.[key] || ''}`.trim())).length;
+            const removedCount = unlinkedKeys.length - replacedCount;
+            const operationTitle = [
+                removedCount ? `Unlink ${removedCount} option${removedCount === 1 ? '' : 's'}` : '',
+                replacedCount ? `${removedCount ? 'replace' : 'Replace'} ${replacedCount} option${replacedCount === 1 ? '' : 's'}` : '',
+            ].filter(Boolean).join(' and ');
 
             const outcome = await runRecordedDataKeyOperation({
                 dryRun,
@@ -808,7 +817,7 @@ async function saveDataKeysNow({
                 },
                 record: () => ({
                     kind: 'unlink',
-                    title: `Unlink ${unlinkedCount} option${unlinkedCount === 1 ? '' : 's'} from “${parentTitle}”`,
+                    title: `${operationTitle} ${replacedCount ? 'in' : 'from'} “${parentTitle}”`,
                     scope: 'library',
                     subjectUniqueKey: parentKeys[0] || '',
                     subjectName: parentTitle,
