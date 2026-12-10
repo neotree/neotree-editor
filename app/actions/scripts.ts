@@ -2941,7 +2941,9 @@ export async function saveScriptsWithItems({ data, uploadedFiles, client, }: {
 
         if (errors.length) return { success: false, errors, info, savedScriptIds, importIdMaps, };
 
-        void recomputeScriptsConditionErrors(savedScriptIds);
+        // Inside a caller's transaction (an import) nothing is committed yet: a recompute now would read the
+        // old state from another connection and store a wrong report. The caller recomputes once it commits.
+        if (!client) void recomputeScriptsConditionErrors(savedScriptIds);
         return { success: true, info, savedScriptIds, importIdMaps, };
     } catch (e: any) {
         logger.error('saveScriptsWithItems ERROR', e.message, e?.cause?.message || '');
