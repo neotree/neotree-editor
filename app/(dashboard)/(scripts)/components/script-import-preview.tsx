@@ -1,6 +1,7 @@
 'use client';
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { ArrowRight, CheckCircle2, Info, Search } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -169,6 +170,74 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                         )}
                     </span>
                 </div>
+            )}
+
+            {!!dataKeys.otherScripts && (
+                <ErrorCard color="warning">
+                    <div className="p-2 text-sm">
+                        <div className="mb-1 font-medium">
+                            {dataKeys.otherScripts.totalScripts === 1 ? '1 other script uses' : `${dataKeys.otherScripts.totalScripts} other scripts use`} the updated data keys and will be updated too
+                        </div>
+                        <div className="mb-1">
+                            {[
+                                dataKeys.otherScripts.screens && `${dataKeys.otherScripts.screens} screen${dataKeys.otherScripts.screens === 1 ? '' : 's'}`,
+                                dataKeys.otherScripts.diagnoses && `${dataKeys.otherScripts.diagnoses} diagnos${dataKeys.otherScripts.diagnoses === 1 ? 'is' : 'es'}`,
+                                dataKeys.otherScripts.problems && `${dataKeys.otherScripts.problems} problem${dataKeys.otherScripts.problems === 1 ? '' : 's'}`,
+                            ].filter(Boolean).join(', ') || 'Script settings'} will take the new labels and options and become drafts to review and publish, as when a key is edited in the data keys library.
+                            {!!dataKeys.otherScripts.othersDrafts && ` ${dataKeys.otherScripts.othersDrafts} of them have another user's unpublished changes, which the update is added to.`}
+                        </div>
+                        <details>
+                            <summary className="cursor-pointer">Scripts</summary>
+                            <div className="mt-1 flex flex-col gap-y-0.5 text-xs">
+                                {dataKeys.otherScripts.scripts.map(sc => (
+                                    <div key={sc.scriptId}>
+                                        <span className="font-medium">{sc.title}</span>
+                                        <span className="opacity-80">
+                                            {' '}&mdash;{' '}
+                                            {[
+                                                sc.screens && `${sc.screens} screen${sc.screens === 1 ? '' : 's'}`,
+                                                sc.diagnoses && `${sc.diagnoses} diagnos${sc.diagnoses === 1 ? 'is' : 'es'}`,
+                                                sc.problems && `${sc.problems} problem${sc.problems === 1 ? '' : 's'}`,
+                                                sc.settings && 'NUID search fields',
+                                            ].filter(Boolean).join(', ')}
+                                        </span>
+                                    </div>
+                                ))}
+                                {dataKeys.otherScripts.totalScripts > dataKeys.otherScripts.scripts.length && (
+                                    <div>&hellip;and {dataKeys.otherScripts.totalScripts - dataKeys.otherScripts.scripts.length} more</div>
+                                )}
+                            </div>
+                        </details>
+                    </div>
+                </ErrorCard>
+            )}
+
+            {!!dataKeys.otherScripts?.publishBlockers?.length && (
+                <ErrorCard>
+                    <div className="p-2 text-sm">
+                        <div className="mb-1 font-medium">
+                            Publishing will be blocked until {dataKeys.otherScripts.publishBlockers.length === 1 ? 'this script is' : `these ${dataKeys.otherScripts.publishBlockers.length} scripts are`} fixed
+                        </div>
+                        <div className="mb-1">
+                            The import drafts {dataKeys.otherScripts.publishBlockers.length === 1 ? 'its' : 'their'} NUID Search fields, and some of them can&apos;t be linked to a library key automatically.
+                            {' '}You can still import; fix them on the NUID Search page before publishing.
+                        </div>
+                        <details>
+                            <summary className="cursor-pointer">Fields to fix</summary>
+                            <div className="mt-1 flex flex-col gap-y-1 text-xs">
+                                {dataKeys.otherScripts.publishBlockers.map(sc => (
+                                    <div key={sc.scriptId}>
+                                        <Link href={`/script/${sc.scriptId}?nuidSearchField=0`} target="_blank" className="font-medium underline-offset-2 hover:underline">{sc.title}</Link>
+                                        <ul className="list-disc pl-5 opacity-90">
+                                            {sc.errors.slice(0, 10).map((e, i) => <li key={`${sc.scriptId}-${i}`}>{e}</li>)}
+                                            {sc.errors.length > 10 && <li>&hellip;and {sc.errors.length - 10} more</li>}
+                                        </ul>
+                                    </div>
+                                ))}
+                            </div>
+                        </details>
+                    </div>
+                </ErrorCard>
             )}
 
             {!!preview.warnings.length && (

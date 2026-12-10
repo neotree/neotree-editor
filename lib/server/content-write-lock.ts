@@ -95,6 +95,14 @@ export class ContentWriteBusyError extends Error {
     }
 }
 
+function signalError(signal: AbortSignal) {
+    const reason = signal.reason;
+    if (reason instanceof Error) return reason;
+    const error = new Error(typeof reason === 'string' && reason ? reason : 'Stopped while waiting for another change to finish.');
+    error.name = 'ImportCancelledError';
+    return error;
+}
+
 /** What is holding the lock right now, if anything. */
 export function getContentWriteHolder(): ContentWriteHolder | null {
     return state.current ? { ...state.current } : null;
@@ -121,10 +129,19 @@ function grantNext() {
  * once when the caller has to queue, with what it is waiting for.
  */
 export async function withContentWriteLock<T>(
-    options: { label: string; maxWaitMs?: number; onWait?: (holder: ContentWriteHolder) => void },
+    options: {
+        label: string;
+        maxWaitMs?: number;
+        onWait?: (holder: ContentWriteHolder) => void;
+        /** Stops waiting when it fires (an import stopped by its watchdog leaves the queue). */
+        signal?: AbortSignal;
+    },
     fn: () => Promise<T>,
 ): Promise<T> {
     if (state.store.getStore()) return fn();
+
+    const signal = options.signal;
+    if (signal?.aborted) throw signalError(signal);
 
     const holder: ContentWriteHolder = { id: ++state.seq, label: options.label, startedAt: Date.now() };
 
@@ -135,14 +152,24 @@ export async function withContentWriteLock<T>(
         const queuedAt = Date.now();
         try { options.onWait?.(blocking); } catch { /* progress only */ }
         await new Promise<void>((resolve, reject) => {
-            const waiter: Waiter = { holder, grant: () => { clearTimeout(timer); resolve(); } };
-            const timer = setTimeout(() => {
+            const leave = () => {
                 const index = state.queue.indexOf(waiter);
-                if (index < 0) return; // granted at the same moment
+                if (index < 0) return false; // granted at the same moment
                 state.queue.splice(index, 1);
-                reject(new ContentWriteBusyError(state.current || blocking, Date.now() - queuedAt));
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', onAbort);
+                return true;
+            };
+            const onAbort = () => { if (leave()) reject(signalError(signal!)); };
+            const waiter: Waiter = {
+                holder,
+                grant: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(); },
+            };
+            const timer = setTimeout(() => {
+                if (leave()) reject(new ContentWriteBusyError(state.current || blocking, Date.now() - queuedAt));
             }, options.maxWaitMs ?? EDITOR_WRITE_WAIT_MS);
             state.queue.push(waiter);
+            signal?.addEventListener('abort', onAbort, { once: true });
         });
     }
 

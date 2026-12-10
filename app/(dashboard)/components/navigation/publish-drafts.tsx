@@ -34,7 +34,8 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Label } from "@/components/ui/label"
 import { pendingChangesAPI } from "@/lib/indexed-db"
 import type { DataKeyIntegrityPublishDetails } from "@/lib/data-key-integrity"
-import { isDataKeyIntegrityPublishDetails, isConfidentialDowngradeDetails } from "@/lib/publish-data"
+import { isDataKeyIntegrityPublishDetails, isConfidentialDowngradeDetails, isNuidSearchPublishDetails, type NuidSearchPublishDetails } from "@/lib/publish-data"
+import { NuidRelinkDialog } from "./nuid-relink-dialog"
 import { getDataKeyIntegrityRulesHref } from "@/lib/data-key-integrity-rules"
 import type { PendingDraftQueueEntry } from "@/app/actions/ops"
 
@@ -113,6 +114,8 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
   const [confidentialDowngradeErrors, setConfidentialDowngradeErrors] = useState<string[]>([])
   const [confidentialDowngradeModalOpen, setConfidentialDowngradeModalOpen] = useState(false)
 
+  const [nuidSearchDetails, setNuidSearchDetails] = useState<NuidSearchPublishDetails | null>(null)
+
   const { publishData: _publishData, discardDrafts: _discardDrafts, authenticatedUser } = useAppContext()
   const isCreatingDataKey = pathname === "/data-keys/new"
 
@@ -160,6 +163,7 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
   useEffect(() => {
     closePublishBlockingModal()
     closeConfidentialDowngradeModal()
+    setNuidSearchDetails(null)
   }, [pathname, closePublishBlockingModal, closeConfidentialDowngradeModal])
 
   const publishData = useCallback(async (overrides?: { allowConfidentialDowngrade?: boolean }) => {
@@ -192,6 +196,8 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
           setPublishBlockingErrors(res.errors)
           setPublishBlockingDetails(blockingDetails)
           setPublishBlockingModalOpen(true)
+        } else if (isNuidSearchPublishDetails(res.blockingDetails)) {
+          setNuidSearchDetails(res.blockingDetails.nuidSearch)
         } else {
           alert({
             variant: "error",
@@ -280,6 +286,12 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
 
   return (
     <>
+      <NuidRelinkDialog
+        details={nuidSearchDetails}
+        onClose={() => setNuidSearchDetails(null)}
+        onPublish={() => publishData()}
+      />
+
       <AlertDialog
         open={publishBlockingModalOpen && !isCreatingDataKey}
         onOpenChange={(open) => {
