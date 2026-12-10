@@ -49,28 +49,20 @@ type DataKeyDeleteReplacementDialogProps = {
     deleting?: boolean;
     /** True while usage is still being checked — the dialog shows a skeleton so it can open instantly. */
     loading?: boolean;
-    /**
-     * 'delete': removal from the library — every used key must get a replacement,
-     * and the action is blocked when no compatible replacement exists.
-     * 'unlink': removal from a parent's options — replacements come from fellow
-     * child keys, and a key without a compatible sibling may proceed (its option
-     * items are removed from screens owned by the parent).
-     */
-    mode?: 'delete' | 'unlink';
     title?: string;
     description?: string;
     confirmLabel?: string;
     onOpenChange: (open: boolean) => void;
     onConfirm: (selection: DataKeyDeleteSelection) => Promise<boolean | void> | boolean | void;
     /**
-     * Delete mode only: enables "Delete anyway" — delete without replacing every
+     * Enables "Delete anyway" — delete without replacing every
      * used key. Replacements the user selected are still applied; the rest have
      * their references removed from the affected scripts. Guarded by the
      * confirmation step before this is called.
      */
     onDeleteAnyway?: (selection: DataKeyDeleteSelection) => Promise<boolean | void> | boolean | void;
     /**
-     * Delete mode only: enables "Selected scripts only" — replace or remove the
+     * Enables "Selected scripts only" — replace or remove the
      * keys in the scripts the user picks, keeping them in the library.
      */
     onApplyToScripts?: (selection: DataKeyDeleteSelection) => Promise<boolean | void> | boolean | void;
@@ -194,7 +186,6 @@ export function DataKeyDeleteReplacementDialog({
     open,
     deleting,
     loading,
-    mode = 'delete',
     title,
     description,
     confirmLabel,
@@ -204,10 +195,9 @@ export function DataKeyDeleteReplacementDialog({
     onApplyToScripts,
     onPreview,
 }: DataKeyDeleteReplacementDialogProps) {
-    const isUnlink = mode === 'unlink';
     const [confirmingDeleteAnyway, setConfirmingDeleteAnyway] = useState(false);
     const [scope, setScope] = useState<DeleteScope>('library');
-    const scriptsOnly = !isUnlink && !!onApplyToScripts && scope === 'scripts';
+    const scriptsOnly = !!onApplyToScripts && scope === 'scripts';
 
     // Keep keyboard/screen-reader users oriented across the two steps: focus
     // lands on the safe action when entering the confirm step, and back on
@@ -306,15 +296,11 @@ export function DataKeyDeleteReplacementDialog({
 
     // Nothing is used in scripts: the dialog doubles as the plain delete
     // confirmation, so the whole flow lives in one consistent surface.
-    const allUnused = !isUnlink && !loading && !!impact.length && !usedItems.length;
+    const allUnused = !loading && !!impact.length && !usedItems.length;
 
-    // In unlink mode a key without a compatible sibling may proceed (its owned
-    // option items are removed); in delete mode it blocks the whole action.
-    const missingReplacement = replaceableItems.some((item) => (
-        !replacements[item.dataKeyId] &&
-        (!isUnlink || !!(candidatesByDataKeyId.get(item.dataKeyId) || []).length)
-    ));
-    const hasCandidateGap = !isUnlink && replaceableItems.some((item) => !(candidatesByDataKeyId.get(item.dataKeyId) || []).length);
+    // Every used (non-parent) key needs a chosen replacement before "Replace and delete".
+    const missingReplacement = replaceableItems.some((item) => !replacements[item.dataKeyId]);
+    const hasCandidateGap = replaceableItems.some((item) => !(candidatesByDataKeyId.get(item.dataKeyId) || []).length);
 
     // Which scripts lose the key's references instead of getting the
     // replacement: everything for parents and unreplaced keys, only the
@@ -324,7 +310,6 @@ export function DataKeyDeleteReplacementDialog({
         : item.scripts.filter((script) => isScriptSelected(item.dataKeyId, script.scriptId));
 
     const getRemovedScriptsForItem = (item: DeleteImpactItem) => {
-        if (isUnlink) return replacements[item.dataKeyId] ? [] : item.scripts;
         if (scriptsOnly) {
             const selectedScripts = getSelectedScriptsForItem(item);
             if (isParentItem(item) || !replacements[item.dataKeyId]) return selectedScripts;
@@ -339,21 +324,20 @@ export function DataKeyDeleteReplacementDialog({
     const unreplacedReplaceableItems = replaceableItems.filter((item) => !replacements[item.dataKeyId]);
 
     // Anything destructive goes through the receipt step before executing.
-    const removalsExist = !isUnlink && !!strippedItems.length;
+    const removalsExist = !!strippedItems.length;
 
     const selectedScriptCount = usedItems.reduce((sum, item) => sum + getSelectedScriptsForItem(item).length, 0);
-    const showScopeSwitch = !isUnlink && !!onApplyToScripts && !loading && !!usedItems.length;
+    const showScopeSwitch = !!onApplyToScripts && !loading && !!usedItems.length;
 
     // With no replaceable keys at all (all parents), "Delete anyway" IS the
     // primary action; otherwise it sits beside the primary button.
-    const showReplaceButton = !allUnused && (isUnlink || !!replaceableItems.length);
-    const showDeleteAnywaySecondary = !isUnlink && !!onDeleteAnyway && showReplaceButton && !!unreplacedReplaceableItems.length;
-    const showDeleteAnywayPrimary = !isUnlink && !!onDeleteAnyway && !showReplaceButton && !!usedItems.length;
+    const showReplaceButton = !allUnused && !!replaceableItems.length;
+    const showDeleteAnywaySecondary = !!onDeleteAnyway && showReplaceButton && !!unreplacedReplaceableItems.length;
+    const showDeleteAnywayPrimary = !!onDeleteAnyway && !showReplaceButton && !!usedItems.length;
 
     // Keys removed from scripts rather than replaced — unreplaced keys and every
     // used parent (parents can't be replaced) — need the explicit "delete anyway".
-    const needsDeleteAnyway = !isUnlink
-        && (!!unreplacedReplaceableItems.length || usedItems.some((item) => isParentItem(item)));
+    const needsDeleteAnyway = (!!unreplacedReplaceableItems.length || usedItems.some((item) => isParentItem(item)));
 
     // The confirm step performs one of three actions; preview exactly that one.
     const receiptAction: DeleteAction = scriptsOnly
@@ -455,7 +439,7 @@ export function DataKeyDeleteReplacementDialog({
                                     ? 'Replace or remove in selected scripts'
                                     : allUnused
                                     ? 'Delete data keys'
-                                    : (title || (!isUnlink && !replaceableItems.length
+                                    : (title || (!replaceableItems.length
                                         ? 'Data keys in use'
                                         : 'Choose replacement data keys'))}
                     </DialogTitle>
@@ -470,13 +454,11 @@ export function DataKeyDeleteReplacementDialog({
                                     ? 'Choose the scripts to change. In each one the key is replaced, or removed if there is no replacement. Other scripts and the library are not changed.'
                                     : allUnused
                                     ? 'None of the selected keys are used in any script.'
-                                    : (description || (isUnlink
-                                        ? 'These options are used in scripts through this data key. Choose a fellow child key to take their place, or continue to remove them from the linked screens.'
-                                        : (!replaceableItems.length
-                                            ? 'These data keys are used in the scripts below. Parent data keys cannot be replaced — deleting removes their references from the scripts.'
-                                            : (onDeleteAnyway
-                                                ? 'These data keys are used in the scripts below. Choose a same-type replacement, or delete anyway to remove their references from the scripts.'
-                                                : 'These data keys are used in scripts. Choose a same-type replacement before deleting them.'))))}
+                                    : (description || (!replaceableItems.length
+                                        ? 'These data keys are used in the scripts below. Parent data keys cannot be replaced — deleting removes their references from the scripts.'
+                                        : (onDeleteAnyway
+                                            ? 'These data keys are used in the scripts below. Choose a same-type replacement, or delete anyway to remove their references from the scripts.'
+                                            : 'These data keys are used in scripts. Choose a same-type replacement before deleting them.')))}
                     </DialogDescription>
                 </DialogHeader>
 
@@ -571,7 +553,7 @@ export function DataKeyDeleteReplacementDialog({
                             })}
                         </div>
 
-                        {!isUnlink && !scriptsOnly && unusedCount > 0 && (
+                        {!scriptsOnly && unusedCount > 0 && (
                             <p className="px-1 text-xs text-muted-foreground">
                                 {unusedCount} more selected data key{unusedCount === 1 ? ' is' : 's are'} not used in
                                 any script and will be deleted as well.
@@ -729,7 +711,7 @@ export function DataKeyDeleteReplacementDialog({
                                             // replacement is chosen; before that every
                                             // script would be removed anyway.
                                             const groupSelected = !scriptsOnly || group.scriptIds.every((scriptId) => isScriptSelected(item.dataKeyId, scriptId));
-                                            const showToggle = !isUnlink && !parent && !!selectedReplacementId && groupSelected;
+                                            const showToggle = !parent && !!selectedReplacementId && groupSelected;
                                             const removed = showToggle && group.scriptIds.every((scriptId) => isScriptRemoved(item.dataKeyId, scriptId));
 
                                             return (
@@ -818,20 +800,16 @@ export function DataKeyDeleteReplacementDialog({
 
                                 {parent ? (
                                     <p className="mt-3 text-xs text-destructive">
-                                        {isUnlink
-                                            ? 'This option is a parent data key — it cannot be replaced. Unlinking removes it from screens linked to this data key.'
-                                            : (scriptsOnly
-                                                ? 'Parent data keys cannot be replaced. Its fields and options are removed from the selected scripts; its child keys stay in the library.'
-                                                : 'Parent data keys cannot be replaced. Deleting removes its fields and options from the scripts above.')}
+                                        {scriptsOnly
+                                            ? 'Parent data keys cannot be replaced. Its fields and options are removed from the selected scripts; its child keys stay in the library.'
+                                            : 'Parent data keys cannot be replaced. Deleting removes its fields and options from the scripts above.'}
                                     </p>
                                 ) : (
                                     <div className="mt-3">
                                         <SearchableReplacementSelect
                                             candidates={candidates}
                                             dataTypeLabel={dataTypeLabel}
-                                            pickerDescription={isUnlink
-                                                ? 'Only fellow child keys of the same type are listed.'
-                                                : 'Only same-type data keys with compatible options are listed.'}
+                                            pickerDescription="Only same-type data keys with compatible options are listed."
                                             excludedDataKeyId={item.dataKeyId}
                                             value={selectedReplacementId}
                                             onChange={(replacementId) => {
@@ -843,12 +821,10 @@ export function DataKeyDeleteReplacementDialog({
                                             disabled={!candidates.length || deleting}
                                         />
                                         {!candidates.length && (
-                                            <p className={isUnlink ? 'mt-2 text-xs text-amber-600 dark:text-amber-400' : 'mt-2 text-xs text-destructive'}>
-                                                {isUnlink
-                                                    ? 'No compatible fellow child key was found. This option will be removed from screens linked to this data key.'
-                                                    : (scriptsOnly
-                                                        ? `No compatible ${dataTypeLabel} replacement exists. It will be removed from the selected scripts.`
-                                                        : `No compatible ${dataTypeLabel} replacement exists.${onDeleteAnyway ? ' You can still delete anyway to remove its references.' : ''}`)}
+                                            <p className="mt-2 text-xs text-destructive">
+                                                {scriptsOnly
+                                                    ? `No compatible ${dataTypeLabel} replacement exists. It will be removed from the selected scripts.`
+                                                    : `No compatible ${dataTypeLabel} replacement exists.${onDeleteAnyway ? ' You can still delete anyway to remove its references.' : ''}`}
                                             </p>
                                         )}
                                         {removedScriptCount > 0 && (
@@ -863,7 +839,7 @@ export function DataKeyDeleteReplacementDialog({
                         );
                     })}
 
-                    {!isUnlink && unusedCount > 0 && (
+                    {unusedCount > 0 && (
                         <p className="px-1 text-xs text-muted-foreground">
                             {unusedCount} more selected data key{unusedCount === 1 ? ' is' : 's are'} not used in
                             any script and will {scriptsOnly ? 'not be changed' : 'be deleted as well'}.
@@ -929,7 +905,7 @@ export function DataKeyDeleteReplacementDialog({
                         </div>
                     ) : (
                         <div className="flex w-full flex-col gap-y-2">
-                            {showReplaceButton && !isUnlink && !!unreplacedReplaceableItems.length && (
+                            {showReplaceButton && !!unreplacedReplaceableItems.length && (
                                 <p className="text-xs text-muted-foreground sm:text-right">
                                     Choose {unreplacedReplaceableItems.length === replaceableItems.length ? '' : 'the remaining '}
                                     replacement{unreplacedReplaceableItems.length === 1 ? '' : 's'} to enable “Replace and delete”.
@@ -973,9 +949,7 @@ export function DataKeyDeleteReplacementDialog({
                                         disabled={deleting || missingReplacement || hasCandidateGap}
                                         onClick={handleConfirm}
                                     >
-                                        {confirmLabel || (isUnlink
-                                            ? 'Replace and unlink'
-                                            : (removalsExist ? 'Continue' : 'Replace and delete'))}
+                                        {confirmLabel || (removalsExist ? 'Continue' : 'Replace and delete')}
                                     </Button>
                                 )}
                                 {showDeleteAnywayPrimary && (
