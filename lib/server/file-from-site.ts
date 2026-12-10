@@ -1,8 +1,9 @@
+import axios from "axios";
 import queryString from "query-string";
 import { validate as isUuid } from "uuid";
 
 import logger from "@/lib/logger";
-import { getSiteAxiosClient } from "@/lib/axios";
+import { REMOTE_EDITOR_TIMEOUT_MS } from "@/lib/remote-timeout";
 import { _saveFile } from "@/databases/mutations/files";
 import { _getFileByFileId, _getFullFileByFileId } from "@/databases/queries/files";
 import { _getSites } from "@/databases/queries/sites";
@@ -64,8 +65,14 @@ export async function copyFileFromSite({ fileId, siteURL }: { fileId: string; si
         const site = sites.data.find(s => comparableSiteLink(s.link) === wanted);
         if (!site) throw new Error(`Site (${siteURL}) was not found!`);
 
-        const axios = await getSiteAxiosClient({ baseURL: site.link, apiKey: site.apiKey, });
-        const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${encodeURIComponent(fileId)}/download`);
+        // Its own client, not the shared lib/axios helper: that one is also handed addresses typed by a user (a
+        // site being added is checked before it is saved), and this request must only go to a stored site.
+        const client = axios.create({
+            baseURL: site.link,
+            timeout: REMOTE_EDITOR_TIMEOUT_MS,
+            headers: { 'x-api-key': site.apiKey },
+        });
+        const downloadedFileRes = await client.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${encodeURIComponent(fileId)}/download`);
         const downloadedFile = downloadedFileRes.data;
 
         if (downloadedFile.errors) throw new Error(downloadedFile.errors.join(', '));
