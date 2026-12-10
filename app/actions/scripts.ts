@@ -27,6 +27,9 @@ import * as mutations from "@/databases/mutations/scripts";
 import * as queries from "@/databases/queries/scripts";
 import { _saveDrugsLibraryItemsUpdateIfExists, _saveDrugsLibraryItemsIfKeysNotExist } from "@/databases/mutations/drugs-library";
 import { _saveDataKeys } from "@/databases/mutations/data-keys";
+import { _updateDataKeysRefs } from "@/databases/mutations/data-keys/_update_data_keys_refs";
+import { normalizeIncomingDataKeyPatch } from "@/lib/data-key-save";
+import { syncScriptConditionReferences } from "@/lib/data-key-condition-sync";
 import { _getSiteApiKey, } from '@/databases/queries/sites';
 import logger from "@/lib/logger";
 import {
@@ -3636,6 +3639,134 @@ async function scriptsUsingDataKeys(uniqueKeys: string[]): Promise<Map<string, {
 }
 
 /**
+ * Saving an imported data key also updates every other script here that uses it (the same reference
+ * update an edit in the data keys library makes), and those screens, diagnoses and problems become
+ * drafts. A dry run of that update, against what the keys will be once saved, so the preview can say so.
+ * Read-only; `excludeScriptIds` (the script being imported into) is rewritten by the import itself.
+ */
+async function previewDataKeyPropagation(params: Parameters<typeof planDataKeyPropagation>[0]): Promise<ScriptImportPreview['dataKeys']['otherScripts']> {
+    try {
+        return await planDataKeyPropagation(params);
+    } catch (e: any) {
+        // only informs the preview: it goes on without it
+        logger.error('previewDataKeyPropagation ERROR', e?.message);
+        return undefined;
+    }
+}
+
+async function planDataKeyPropagation({
+    keys,
+    excludeScriptIds,
+    userId,
+}: {
+    keys: Awaited<ReturnType<typeof parseImportedDataKeys>>['dataKeys'];
+    excludeScriptIds: string[];
+    userId?: string | null;
+}): Promise<ScriptImportPreview['dataKeys']['otherScripts']> {
+    // A key new to this library is included too: a script here may already point at its id (an older
+    // import that kept the source editor's ids), and saving the key updates that script like any other.
+    const toSave = keys.filter(k => k.uniqueKey);
+    if (!toSave.length) return undefined;
+
+    const { data: current } = await _getDataKeys({ uniqueKeys: toSave.map(k => k.uniqueKey), returnDraftsIfExist: true });
+    const currentByKey = new Map(current.map(k => [k.uniqueKey, k]));
+    type SavedKey = (typeof current)[number];
+    const next = toSave.map(k => {
+        const existing = currentByKey.get(k.uniqueKey);
+        // as _saveDataKeys builds the saved key: the stored key overlaid with the incoming patch
+        const { uuid: _uuid, ...patch } = normalizeIncomingDataKeyPatch(toDataKeySavePayload(k));
+        if (existing) return { ...existing, ...patch, uniqueKey: existing.uniqueKey } as SavedKey;
+        return { ...patch, uuid: k.uuid, uniqueKey: k.uniqueKey } as unknown as SavedKey;
+    });
+
+    const res = await _updateDataKeysRefs({ dataKeys: next, dryRun: true, userId: userId || undefined });
+    if (!res.success || !res.preview) {
+        logger.error('previewDataKeyPropagation ERROR', res.errors?.join(', '));
+        return undefined;
+    }
+
+    const excluded = new Set(excludeScriptIds);
+    type Entity = {
+        scriptId?: string | null; scriptTitle?: string | null; isDraft?: boolean; draftCreatedByUserId?: string | null;
+        screenId?: string; diagnosisId?: string; problemId?: string;
+    };
+    type Kind = 'screens' | 'diagnoses' | 'problems';
+    const idOf = (e: Entity, kind: Kind) => (kind === 'screens' ? e.screenId : kind === 'diagnoses' ? e.diagnosisId : e.problemId) || '';
+    // per script, the ids of the items that change (an item changed by both steps counts once)
+    const byScript = new Map<string, { title: string; settings: boolean } & Record<Kind, Set<string>>>();
+    const othersDraftIds = new Set<string>();
+    const entry = (scriptId: string, title?: string | null) => {
+        const found = byScript.get(scriptId) || { title: title || scriptId, settings: false, screens: new Set<string>(), diagnoses: new Set<string>(), problems: new Set<string>() };
+        byScript.set(scriptId, found);
+        return found;
+    };
+    const add = (e: Entity, kind: Kind) => {
+        const id = idOf(e, kind);
+        if (!e.scriptId || !id || excluded.has(e.scriptId)) return;
+        entry(e.scriptId, e.scriptTitle)[kind].add(id);
+        if (e.isDraft && (e.draftCreatedByUserId || null) !== (userId || null)) othersDraftIds.add(`${kind}:${id}`);
+    };
+    res.preview.screens.forEach(e => add(e as Entity, 'screens'));
+    res.preview.diagnoses.forEach(e => add(e as Entity, 'diagnoses'));
+    res.preview.problems.forEach(e => add(e as Entity, 'problems'));
+    res.preview.scriptRecords.forEach(e => {
+        if (e.scriptId && !excluded.has(e.scriptId)) entry(e.scriptId, e.scriptTitle).settings = true;
+    });
+
+    // The save's next step: where a key's name changes, conditions in the scripts the references update touched
+    // follow it ($Old -> $New, $Key = 'Old' -> 'New'), as _saveDataKeys does with _syncConditionRefsAfterReplacement.
+    // Planned on those scripts as the references update leaves them (its evidence is the renamed fields).
+    const renames = next.flatMap(k => {
+        const from = `${currentByKey.get(k.uniqueKey)?.name || ''}`.trim();
+        const to = `${k.name || ''}`.trim();
+        return from && to && from.toLowerCase() !== to.toLowerCase() ? [{ from, to }] : [];
+    });
+    const touchedScriptIds = Array.from(new Set((res.affected?.scripts || []).map(sc => sc.scriptId).filter(Boolean)));
+    if (renames.length && touchedScriptIds.length) {
+        const [screensRes, diagnosesRes, problemsRes] = await Promise.all([
+            queries._getScreens({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+            queries._getDiagnoses({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+            queries._getProblems({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+        ]);
+        const overlay = <T extends Entity>(rows: T[], updatedRows: Entity[], kind: Kind) => {
+            const updatedById = new Map(updatedRows.map(e => [idOf(e, kind), e]));
+            return rows.map(row => (updatedById.get(idOf(row, kind)) || row) as T);
+        };
+        const screens = overlay(screensRes.data as Entity[], res.preview.screens as Entity[], 'screens');
+        const diagnoses = overlay(diagnosesRes.data as Entity[], res.preview.diagnoses as Entity[], 'diagnoses');
+        const problems = overlay(problemsRes.data as Entity[], res.preview.problems as Entity[], 'problems');
+        for (const scriptId of touchedScriptIds) {
+            const inScript = <T extends Entity>(rows: T[]) => rows.filter(row => `${row.scriptId || ''}` === scriptId);
+            const plan = syncScriptConditionReferences({
+                screens: inScript(screens), diagnoses: inScript(diagnoses), problems: inScript(problems), renames,
+            });
+            const byId = <T extends Entity>(rows: T[], kind: Kind) => new Map(inScript(rows).map(row => [idOf(row, kind), row]));
+            const screensById = byId(screens, 'screens');
+            const diagnosesById = byId(diagnoses, 'diagnoses');
+            const problemsById = byId(problems, 'problems');
+            plan.screens.forEach(patch => { const e = screensById.get(patch.screenId); if (e) add(e, 'screens'); });
+            plan.diagnoses.forEach(patch => { const e = diagnosesById.get(patch.diagnosisId); if (e) add(e, 'diagnoses'); });
+            plan.problems.forEach(patch => { const e = problemsById.get(patch.problemId); if (e) add(e, 'problems'); });
+        }
+    }
+    if (!byScript.size) return undefined;
+    const othersDrafts = othersDraftIds.size;
+
+    const scripts = Array.from(byScript.entries()).map(([scriptId, e]) => ({
+        scriptId, title: e.title, screens: e.screens.size, diagnoses: e.diagnoses.size, problems: e.problems.size, settings: e.settings,
+    })).sort((a, b) =>
+        (b.screens + b.diagnoses + b.problems) - (a.screens + a.diagnoses + a.problems) || a.title.localeCompare(b.title));
+    return {
+        scripts: scripts.slice(0, 50),
+        totalScripts: scripts.length,
+        screens: scripts.reduce((sum, e) => sum + e.screens, 0),
+        diagnoses: scripts.reduce((sum, e) => sum + e.diagnoses, 0),
+        problems: scripts.reduce((sum, e) => sum + e.problems, 0),
+        othersDrafts,
+    };
+}
+
+/**
  * Export = the target editor imports from this one. The target runs its normal import (merge, preview,
  * drafts owned by the person exporting), instead of this editor pushing whole scripts into it.
  */
@@ -4176,6 +4307,12 @@ async function copyScriptsInternal(params?: {
                     sourceMismatch = `The source script "${source.title}" does not have the same title as this script ("${plan.target.script.title}"). Check the script ID before importing.`;
                 }
 
+                if (dryRun) {
+                    dataKeysPreview.otherScripts = await previewDataKeyPropagation({
+                        keys: dataKeysToSave, excludeScriptIds: [targetScriptId], userId,
+                    });
+                }
+
                 const preview: ScriptImportPreview = {
                     ...plan.preview,
                     upToDate: plan.preview.upToDate && !dataKeysToSave.length,
@@ -4232,6 +4369,12 @@ async function copyScriptsInternal(params?: {
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, false);
             } else if (scripts.data.length) {
                 if (dryRun) {
+                    dataKeysPreview.otherScripts = await previewDataKeyPropagation({
+                        keys: dataKeysToSave,
+                        // copied over an existing script: that one is replaced by the import itself
+                        excludeScriptIds: overWriteScriptWithId ? [overWriteScriptWithId] : [],
+                        userId,
+                    });
                     const preview: ScriptImportPreview[] = scripts.data.map(s => ({
                         mode: 'new_copy',
                         sourceScript: { scriptId: s.scriptId, title: s.title || '' },

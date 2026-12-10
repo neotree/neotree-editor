@@ -171,6 +171,46 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                 </div>
             )}
 
+            {!!dataKeys.otherScripts && (
+                <ErrorCard color="warning">
+                    <div className="p-2 text-sm">
+                        <div className="mb-1 font-medium">
+                            {dataKeys.otherScripts.totalScripts === 1 ? '1 other script uses' : `${dataKeys.otherScripts.totalScripts} other scripts use`} the updated data keys and will be updated too
+                        </div>
+                        <div className="mb-1">
+                            {[
+                                dataKeys.otherScripts.screens && `${dataKeys.otherScripts.screens} screen${dataKeys.otherScripts.screens === 1 ? '' : 's'}`,
+                                dataKeys.otherScripts.diagnoses && `${dataKeys.otherScripts.diagnoses} diagnos${dataKeys.otherScripts.diagnoses === 1 ? 'is' : 'es'}`,
+                                dataKeys.otherScripts.problems && `${dataKeys.otherScripts.problems} problem${dataKeys.otherScripts.problems === 1 ? '' : 's'}`,
+                            ].filter(Boolean).join(', ') || 'Script settings'} will take the new labels and options and become drafts to review and publish, as when a key is edited in the data keys library.
+                            {!!dataKeys.otherScripts.othersDrafts && ` ${dataKeys.otherScripts.othersDrafts} of them have another user's unpublished changes, which the update is added to.`}
+                        </div>
+                        <details>
+                            <summary className="cursor-pointer">Scripts</summary>
+                            <div className="mt-1 flex flex-col gap-y-0.5 text-xs">
+                                {dataKeys.otherScripts.scripts.map(sc => (
+                                    <div key={sc.scriptId}>
+                                        <span className="font-medium">{sc.title}</span>
+                                        <span className="opacity-80">
+                                            {' '}&mdash;{' '}
+                                            {[
+                                                sc.screens && `${sc.screens} screen${sc.screens === 1 ? '' : 's'}`,
+                                                sc.diagnoses && `${sc.diagnoses} diagnos${sc.diagnoses === 1 ? 'is' : 'es'}`,
+                                                sc.problems && `${sc.problems} problem${sc.problems === 1 ? '' : 's'}`,
+                                                sc.settings && 'NUID search fields',
+                                            ].filter(Boolean).join(', ')}
+                                        </span>
+                                    </div>
+                                ))}
+                                {dataKeys.otherScripts.totalScripts > dataKeys.otherScripts.scripts.length && (
+                                    <div>&hellip;and {dataKeys.otherScripts.totalScripts - dataKeys.otherScripts.scripts.length} more</div>
+                                )}
+                            </div>
+                        </details>
+                    </div>
+                </ErrorCard>
+            )}
+
             {!!preview.warnings.length && (
                 <ErrorCard color="warning">
                     <ul className="list-disc space-y-1 py-2 pl-5 text-sm">

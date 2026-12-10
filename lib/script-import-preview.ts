@@ -86,6 +86,20 @@ export type ScriptImportPreview = {
          * unless the person importing chose to lower it (copyScripts' lowerConfidentiality).
          */
         confidentiality?: ScriptImportConfidentiality[];
+        /**
+         * Other scripts here that use the updated keys: saving a key updates every script using it (as an
+         * edit in the data keys library does), so these become drafts too. Absent when there are none.
+         */
+        otherScripts?: {
+            /** The scripts with the most changes first, capped at 50 (see totalScripts). */
+            scripts: { scriptId: string; title: string; screens: number; diagnoses: number; problems: number; settings: boolean }[];
+            totalScripts: number;
+            screens: number;
+            diagnoses: number;
+            problems: number;
+            /** Of those, items another user has unpublished changes in (the update goes into their draft). */
+            othersDrafts: number;
+        };
     };
     warnings: string[];
     /** The import needs an explicit confirmation before it can run. */
