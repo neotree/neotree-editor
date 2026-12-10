@@ -22,6 +22,11 @@ export function withoutTrailingSlashes(url: string) {
     return url.slice(0, end);
 }
 
+/** A site address as compared: no scheme (http and https are the same site), no trailing slash, any case. */
+function comparableSiteLink(url: string) {
+    return withoutTrailingSlashes(`${url || ''}`.trim()).replace(/^https?:\/\//i, '').toLowerCase();
+}
+
 /** The address a file has on this editor. */
 export function localFileURL(fileId: string, metadata?: unknown) {
     let q = queryString.stringify({ ...(metadata as object || {}) });
@@ -51,14 +56,14 @@ export async function copyFileFromSite({ fileId, siteURL }: { fileId: string; si
             return { data: { fileId, fileURL: localFileURL(fileId, fileExists.data.metadata), }, };
         }
 
-        // A file address has no trailing slash; a site may have been saved with one.
-        const link = withoutTrailingSlashes(siteURL);
-        const sites = await _getSites({ links: [link, `${link}/`], });
+        // Only ever one of this editor's registered sites, at the address stored for it. The list is loaded
+        // without the address asked for, and matched here, so the request's host never comes from the caller.
+        const sites = await _getSites();
         if (sites.errors) throw new Error(sites.errors.join(', '));
-        const [site] = sites.data;
+        const wanted = comparableSiteLink(siteURL);
+        const site = sites.data.find(s => comparableSiteLink(s.link) === wanted);
         if (!site) throw new Error(`Site (${siteURL}) was not found!`);
 
-        // Only ever one of this editor's registered sites, at the address stored for it (not the one asked for).
         const axios = await getSiteAxiosClient({ baseURL: site.link, apiKey: site.apiKey, });
         const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${encodeURIComponent(fileId)}/download`);
         const downloadedFile = downloadedFileRes.data;
