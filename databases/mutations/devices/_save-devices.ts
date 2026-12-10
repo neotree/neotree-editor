@@ -11,6 +11,7 @@ async function deviceIdExists(deviceId: string) {
     return !!n;
 }
 import { DeviceDetails } from '@/types';
+import { createDeviceAuthSecret } from '@/lib/device-credentials';
 import { describeError } from '@/lib/server/db-errors';
 import { mergeDeviceDetails } from '@/lib/device-uid';
 
@@ -73,12 +74,18 @@ export async function _saveDevices({ data, returnSaved, }: {
         }
 
         for (const d of insertData) {
+            // A new device gets its own auth secret (unless one is given), made once so a retry keeps it.
+            const values = {
+                ...d,
+                deviceAuthSecret: d.deviceAuthSecret || createDeviceAuthSecret(),
+                deviceAuthSecretRotatedAt: d.deviceAuthSecretRotatedAt || new Date(),
+            };
             // Two tablets registering at once can pick the same free hash; the unique constraint
             // rejects the second, which then simply picks again.
             for (let attempt = 1; ; attempt++) {
                 try {
                     const deviceHash = await _getUniqueDeviceHash(d.deviceId);
-                    const inserted = await db.insert(devices).values({ ...d, deviceHash, }).returning();
+                    const inserted = await db.insert(devices).values({ ...values, deviceHash, }).returning();
                     if (returnSaved) {
                         response.inserted.push(...inserted.map(r => ({
                             ...r,
