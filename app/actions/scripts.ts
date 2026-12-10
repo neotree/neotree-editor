@@ -85,6 +85,7 @@ import { loadRemoteDataKeys, loadRemoteScripts, loadRemoteScriptsWithItems, uplo
 import { uploadReferencedFileIfMissing } from "@/lib/files";
 import { actingUserHeaders } from "@/lib/acting-user";
 import { escapeLikePattern } from "@/lib/sql-like";
+import { currentImportSignal, throwIfImportCancelled, withImportCancellation } from "@/lib/server/import-cancellation";
 import {
     assignMergedPositions,
     contentChanged,
@@ -2752,6 +2753,7 @@ export async function saveScriptsWithItems({ data, uploadedFiles, client, }: {
         }
 
         for (const { overWriteScriptWithId, draftOrigin, keepSourceIds, ...script } of data) {
+            throwIfImportCancelled();
             const overWriteScript = !overWriteScriptWithId ? { data: null, } : await getScript({
                 scriptId: overWriteScriptWithId,
                 returnDraftIfExists: true,
@@ -3415,88 +3417,91 @@ async function applyMergeImport({
     const draftOrigin = 'import' as const;
     const oldScriptId = plan.target.script.oldScriptId ?? null;
     return await db.transaction(async (tx) => {
-        await lockContentWritesInTransaction(tx);
-        if (plan.script) {
-            const res = await saveScripts({ data: [plan.script as any], draftOrigin, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
+        // listening first: a stop also cancels the wait for the database lock
+        return withImportCancellation(tx, async () => {
+            await lockContentWritesInTransaction(tx);
+            if (plan.script) {
+                const res = await saveScripts({ data: [plan.script as any], draftOrigin, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
 
-        if (plan.screens.remove.length) {
-            // The source removed these; its own references to them went with it, so the editor's
-            // outcome-reference guard (which reads the published state) does not apply here.
-            const res = await mutations._deleteScreens({ screensIds: plan.screens.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.screens.toSave.length) {
-            const res = await saveScriptScreens({
-                screens: plan.screens.toSave,
-                scriptId: targetScriptId,
-                preserveScreensIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
+            if (plan.screens.remove.length) {
+                // The source removed these; its own references to them went with it, so the editor's
+                // outcome-reference guard (which reads the published state) does not apply here.
+                const res = await mutations._deleteScreens({ screensIds: plan.screens.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.screens.toSave.length) {
+                const res = await saveScriptScreens({
+                    screens: plan.screens.toSave,
+                    scriptId: targetScriptId,
+                    preserveScreensIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (plan.diagnoses.remove.length) {
+                const res = await mutations._deleteDiagnoses({ diagnosesIds: plan.diagnoses.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.diagnoses.toSave.length) {
+                const res = await saveScriptDiagnoses({
+                    diagnoses: plan.diagnoses.toSave,
+                    scriptId: targetScriptId,
+                    preserveDiagnosesIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (plan.problems.remove.length) {
+                const res = await mutations._deleteProblems({ problemsIds: plan.problems.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.problems.toSave.length) {
+                const res = await saveScriptProblems({
+                    problems: plan.problems.toSave,
+                    scriptId: targetScriptId,
+                    preserveProblemsIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (saveLibraries) await saveLibraries(tx);
+
+            const hasDrafts = (await _getScriptsWithDrafts([targetScriptId], tx)).has(targetScriptId);
+            await _recordScriptImport({
+                targetScriptId,
+                sourceSiteId,
+                sourceSiteLink,
+                snapshot,
+                sourceFingerprint,
+                userId,
+                hasDrafts,
                 client: tx,
             });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
 
-        if (plan.diagnoses.remove.length) {
-            const res = await mutations._deleteDiagnoses({ diagnosesIds: plan.diagnoses.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.diagnoses.toSave.length) {
-            const res = await saveScriptDiagnoses({
-                diagnoses: plan.diagnoses.toSave,
-                scriptId: targetScriptId,
-                preserveDiagnosesIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
-                client: tx,
-            });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-
-        if (plan.problems.remove.length) {
-            const res = await mutations._deleteProblems({ problemsIds: plan.problems.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.problems.toSave.length) {
-            const res = await saveScriptProblems({
-                problems: plan.problems.toSave,
-                scriptId: targetScriptId,
-                preserveProblemsIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
-                client: tx,
-            });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-
-        if (saveLibraries) await saveLibraries(tx);
-
-        const hasDrafts = (await _getScriptsWithDrafts([targetScriptId], tx)).has(targetScriptId);
-        await _recordScriptImport({
-            targetScriptId,
-            sourceSiteId,
-            sourceSiteLink,
-            snapshot,
-            sourceFingerprint,
-            userId,
-            hasDrafts,
-            client: tx,
+            return {
+                screens: plan.screens.toSave.length,
+                diagnoses: plan.diagnoses.toSave.length,
+                problems: plan.problems.toSave.length,
+                hasDrafts,
+            };
         });
-
-        return {
-            screens: plan.screens.toSave.length,
-            diagnoses: plan.diagnoses.toSave.length,
-            problems: plan.problems.toSave.length,
-            hasDrafts,
-        };
     });
 }
 
@@ -3548,6 +3553,7 @@ async function getOptionsUsedOutsideScripts(
     const OPTIONS_PER_QUERY = 1000;
     const options = Array.from(byOption.keys());
     for (let i = 0; i < options.length; i += OPTIONS_PER_QUERY) {
+        throwIfImportCancelled();
         const chunk = options.slice(i, i + OPTIONS_PER_QUERY);
         const patterns = sql`array[${sql.join(chunk.map(option => sql`${`%${escapeLikePattern(option)}%`}`), sql`, `)}]::text[]`;
         const [published, drafts] = await Promise.all([
@@ -3652,6 +3658,11 @@ async function exportScriptsViaRemoteImport({
     let failedPolls = 0;
     let first = true;
     while (true) {
+        // This editor's own job was stopped (its watchdog): stop waiting for the target. The import there
+        // goes on (or is stopped by its own watchdog); the message says so.
+        if (currentImportSignal()?.aborted) {
+            return { success: false, errors: [`Stopped waiting for ${targetName}: the export ran too long. ${targetName} may still finish the import: check its drafts before trying again.`], info, };
+        }
         let data: { started?: boolean } & Awaited<ReturnType<typeof saveScriptsWithItems>> & { preview?: ScriptImportPreview[] };
         try {
             const res = await axiosClient.post('/api/scripts/copy', first ? body : { ...body, resume: true }, { headers });
@@ -3866,6 +3877,7 @@ async function copyScriptsInternal(params?: {
                 return { success: false, errors: [`Script(s) not found on the source site: ${scriptsIds.join(', ')}`], info, };
             }
 
+            throwIfImportCancelled();
             if (!dryRun) {
                 step = `copying files from ${siteName}`;
                 const uploadRes = await uploadRemoteFiles({
@@ -3903,6 +3915,7 @@ async function copyScriptsInternal(params?: {
 
         const runLocally = async (): Promise<typeof response | null> => {
             step = 'checking this editor';
+            throwIfImportCancelled();
             if (overWriteScriptWithId) {
                 const blocked = await getOtherDraftOwners(overWriteScriptWithId, userId);
                 if (blocked) return { success: false, errors: [blocked], info, };
@@ -3942,6 +3955,7 @@ async function copyScriptsInternal(params?: {
                 const parseImportedStartedAt = Date.now();
                 for (const s of scripts.data) {
                     index++;
+                    throwIfImportCancelled();
                     // Only the source's published state is imported; say so when it has more.
                     if ((s as any).hasChangedItems || (s as any).hasDeletedItems || (s as any).isDraft) {
                         warnings.push(`"${s.title}" has unpublished changes on the source editor. They are not part of this import until they are published there.`);
@@ -4073,6 +4087,7 @@ async function copyScriptsInternal(params?: {
                 const source = scripts.data[0] as unknown as RemoteScriptWithItems;
                 const targetScriptId = overWriteScriptWithId!;
 
+                throwIfImportCancelled();
                 const plan = await planMergeImport({
                     source,
                     targetScriptId,
@@ -4108,6 +4123,7 @@ async function copyScriptsInternal(params?: {
                 }
 
                 step = 'saving the scripts';
+                throwIfImportCancelled();
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, true);
                 const saveScriptsStartedAt = Date.now();
                 try {
@@ -4170,55 +4186,59 @@ async function copyScriptsInternal(params?: {
                 }
 
                 step = 'saving the scripts';
+                throwIfImportCancelled();
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, true);
 
                 const saveScriptsStartedAt = Date.now();
                 try {
                     response = await db.transaction(async (tx) => {
-                        await lockContentWritesInTransaction(tx);
-                        const res = await saveScriptsWithItems({
-                            client: tx,
-                            uploadedFiles: importedFiles,
-                            data: scripts.data.map(s => ({
-                                ...(withoutKeys(s, IMPORT_ROW_KEYS) as typeof s),
-                                overWriteScriptWithId,
-                                keepSourceIds: !!fromRemoteSiteId && syncSettings.role !== 'off' && syncSettings.keepSameIds,
-                                draftOrigin: fromRemoteSiteId ? 'import' : 'editor',
-                                hospitalId: undefined!,
-                                hospitalName: undefined!,
-                            })),
-                        });
-                        if (!res.success || res.errors?.length) throw new ImportRolledBack(res);
+                        // listening first: a stop also cancels the wait for the database lock
+                        return withImportCancellation(tx, async () => {
+                            await lockContentWritesInTransaction(tx);
+                            const res = await saveScriptsWithItems({
+                                client: tx,
+                                uploadedFiles: importedFiles,
+                                data: scripts.data.map(s => ({
+                                    ...(withoutKeys(s, IMPORT_ROW_KEYS) as typeof s),
+                                    overWriteScriptWithId,
+                                    keepSourceIds: !!fromRemoteSiteId && syncSettings.role !== 'off' && syncSettings.keepSameIds,
+                                    draftOrigin: fromRemoteSiteId ? 'import' : 'editor',
+                                    hospitalId: undefined!,
+                                    hospitalName: undefined!,
+                                })),
+                            });
+                            if (!res.success || res.errors?.length) throw new ImportRolledBack(res);
 
-                        // Remember where each new copy came from, so a later import into it can merge.
-                        if (fromRemoteSiteId) {
-                            for (const [newScriptId, maps] of Object.entries(res.importIdMaps || {})) {
-                                const source = scripts.data.find(s => s.scriptId === maps.sourceScriptId);
-                                if (!source) continue;
-                                await _recordScriptImport({
-                                    targetScriptId: newScriptId,
-                                    sourceSiteId: fromRemoteSiteId,
-                                    sourceSiteLink: siteUrl,
-                                    sourceFingerprint: sourceFingerprints.get(source.scriptId) || null,
-                                    userId,
-                                    hasDrafts: true,
-                                    snapshot: {
-                                        sourceScriptId: source.scriptId,
-                                        importedAt: new Date().toISOString(),
-                                        script: scriptImportProps(source),
-                                        screens: source.screens as any[],
-                                        diagnoses: source.diagnoses as any[],
-                                        problems: source.problems as any[],
-                                        dataKeys: dataKeySnapshots[source.scriptId] || {},
-                                        idMap: { screens: maps.screens, diagnoses: maps.diagnoses, problems: maps.problems },
-                                    },
-                                    client: tx,
-                                });
+                            // Remember where each new copy came from, so a later import into it can merge.
+                            if (fromRemoteSiteId) {
+                                for (const [newScriptId, maps] of Object.entries(res.importIdMaps || {})) {
+                                    const source = scripts.data.find(s => s.scriptId === maps.sourceScriptId);
+                                    if (!source) continue;
+                                    await _recordScriptImport({
+                                        targetScriptId: newScriptId,
+                                        sourceSiteId: fromRemoteSiteId,
+                                        sourceSiteLink: siteUrl,
+                                        sourceFingerprint: sourceFingerprints.get(source.scriptId) || null,
+                                        userId,
+                                        hasDrafts: true,
+                                        snapshot: {
+                                            sourceScriptId: source.scriptId,
+                                            importedAt: new Date().toISOString(),
+                                            script: scriptImportProps(source),
+                                            screens: source.screens as any[],
+                                            diagnoses: source.diagnoses as any[],
+                                            problems: source.problems as any[],
+                                            dataKeys: dataKeySnapshots[source.scriptId] || {},
+                                            idMap: { screens: maps.screens, diagnoses: maps.diagnoses, problems: maps.problems },
+                                        },
+                                        client: tx,
+                                    });
+                                }
                             }
-                        }
 
-                        await saveLibraries(tx);
-                        return res;
+                            await saveLibraries(tx);
+                            return res;
+                        });
                     });
                     void recomputeScriptsConditionErrors(response.savedScriptIds || []);
                 } catch (e: any) {
@@ -4252,6 +4272,8 @@ async function copyScriptsInternal(params?: {
         const early = dryRun ? await runLocally() : await withContentWriteLock({
             label: describeImport(),
             maxWaitMs: IMPORT_WRITE_WAIT_MS,
+            // an import stopped by its watchdog stops waiting too
+            signal: currentImportSignal(),
             onWait: () => {
                 step = 'waiting for another change on this editor to finish';
                 void broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.waiting_for_other_changes, true);

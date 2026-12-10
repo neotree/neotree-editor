@@ -22,6 +22,7 @@ import {
     syncScreenReference,
 } from './_update_data_keys_refs.helpers';
 import { escapeLikePattern } from '@/lib/sql-like';
+import { ImportCancelledError, throwIfImportCancelled } from '@/lib/server/import-cancellation';
 
 export type UpdateDataKeysRefsParams = {
     broadcastAction?: boolean;
@@ -393,6 +394,7 @@ export async function _updateDataKeysRefs({
         }
 
         for (const patternChunk of likePatternChunks) {
+            throwIfImportCancelled();
             const chunkCandidates = await Promise.all([
                 executor
                     .select({ scriptId: screens.scriptId })
@@ -1123,6 +1125,10 @@ export async function _updateDataKeysRefs({
                 });
                 return null;
             } catch (e: any) {
+                if (e instanceof ImportCancelledError) throw e;
+                // Stopped mid-save: the save helpers report that (and a cancelled statement) as ordinary
+                // errors. Do not retry item by item: end the whole save here, so it rolls back.
+                throwIfImportCancelled();
                 return e instanceof ChunkSaveFailed ? e.errors : [e?.message || 'The save failed'];
             }
         };
@@ -1135,6 +1141,8 @@ export async function _updateDataKeysRefs({
             onSaved: (count: number) => void;
         }) => {
             for (const chunk of chunkArray(items, SAVE_CHUNK_SIZE)) {
+                // an import stopped by its watchdog: not caught below, so the whole save fails and rolls back
+                throwIfImportCancelled();
                 const chunkErrors = await saveInSavepoint((tx) => save(chunk, tx));
                 if (!chunkErrors) {
                     onSaved(chunk.length);

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { isAuthenticated } from "@/app/actions/is-authenticated";
 import { copyScripts } from "@/app/actions/scripts";
-import { startOrJoinImportJob, buildImportContentKey, buildImportLogicalKey } from "@/lib/import-jobs";
+import { startOrJoinImportJob, buildImportContentKey, buildImportLogicalKey, IMPORT_JOB_EXPORT_STOPPED_MESSAGE, IMPORT_JOB_MAX_DURATION_MS } from "@/lib/import-jobs";
 import logger from "@/lib/logger";
 
 export async function POST(req: NextRequest) {
@@ -47,6 +47,8 @@ export async function POST(req: NextRequest) {
             // polls ask for a job already started; they never start one
             resume: !!resume,
             contentKey: buildImportContentKey(keyParams),
+            // an export runs on the other editor, which is not rolled back if this job is stopped
+            stoppedMessage: body.toRemoteSiteId ? IMPORT_JOB_EXPORT_STOPPED_MESSAGE(IMPORT_JOB_MAX_DURATION_MS) : undefined,
             run: () => copyScripts({ ...copyParams, requestKey, }),
         });
 

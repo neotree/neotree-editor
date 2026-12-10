@@ -4,6 +4,7 @@ import { broadcastActionInProgress as _broadcastActionInProgress, BROADCAST_ACTI
 import { getSiteAxiosClient }from '@/lib/server/axios';
 import logger from '@/lib/logger';
 import { describeError } from '@/lib/server/db-errors';
+import { throwIfImportCancelled } from '@/lib/server/import-cancellation';
 import {
     type GetDataKeysParams,
     type GetDataKeysResults,
@@ -583,6 +584,8 @@ export const uploadRemoteFiles = async ({
         // Each file is a distinct, already-deduplicated fileId, so these are
         // independent network round trips — safe to run concurrently.
         await runWithConcurrency(filesParam, UPLOAD_FILES_CONCURRENCY, async (f) => {
+            // an import stopped by its watchdog copies no more files
+            throwIfImportCancelled();
             const res = await uploadReferencedFileIfMissing(f);
             if (res.errors?.length) errors = [...errors, ...res.errors];
             if (res.file) {

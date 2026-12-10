@@ -1,4 +1,5 @@
 import { broadcastImportJobComplete } from "@/lib/in-progress";
+import { runCancellable } from "@/lib/server/import-cancellation";
 import { _countDrafts } from "@/databases/queries/ops";
 import logger from "@/lib/logger";
 
@@ -53,13 +54,35 @@ const parsePositiveInt = (value: string | undefined, fallback: number) => {
     return normalized > 0 ? normalized : fallback;
 };
 
-// Safety net: if a job never settles (a genuine hang — not just a slow but
-// active step), stop telling the frontend it's still fine after this long.
-// Unlike an nginx/proxy timeout, this does NOT kill or cancel the underlying
-// work — the import keeps running server-side regardless. It only stops the
-// UI from silently waiting forever with no signal that something's wrong; if
-// the real result shows up later, it's discarded (see `settled` below).
+// Safety net: an import still running after this long is stopped (lib/server/import-cancellation.ts): its
+// loops stop, the statement running in its transaction is cancelled, the transaction rolls back and this
+// editor's write lock is released. It used to only tell the frontend "taking too long" while the import kept
+// running, and kept every other save on the editor blocked, until it ended on its own.
 const MAX_JOB_DURATION_MS = parsePositiveInt(process.env.IMPORT_JOB_MAX_DURATION_MS, 20 * 60 * 1000);
+
+// After stopping an import, how long to wait for it to actually end (rolled back) before answering anyway.
+const STOP_GRACE_MS = parsePositiveInt(process.env.IMPORT_JOB_STOP_GRACE_MS, 60 * 1000);
+
+const minutes = (ms: number) => {
+    const m = Math.round(ms / 60000);
+    return m >= 1 ? `${m} minute${m === 1 ? '' : 's'}` : `${Math.round(ms / 1000)} seconds`;
+};
+
+/** How long an import may run before the watchdog stops it. */
+export const IMPORT_JOB_MAX_DURATION_MS = MAX_JOB_DURATION_MS;
+
+/** What the person is told when the watchdog stopped their import (and it did stop). */
+export const IMPORT_JOB_STOPPED_MESSAGE = (ms: number) =>
+    `The import was stopped because it was still running after ${minutes(ms)}. Nothing was saved: the scripts and data keys are as they were before it started. ` +
+    'Try again; if it keeps happening, ask an admin to look at the editor\'s logs.';
+
+/** What the person is told when the watchdog stopped an export: the other editor may still finish it. */
+export const IMPORT_JOB_EXPORT_STOPPED_MESSAGE = (ms: number, target = 'The other editor') =>
+    `Stopped waiting for the export after ${minutes(ms)}. ${target} may still finish it: check its drafts before trying again.`;
+
+/** When a stopped import did not end within the grace period either (it is stuck outside the database). */
+export const IMPORT_JOB_NOT_STOPPED_MESSAGE = (ms: number) =>
+    `The import is taking longer than expected (over ${minutes(ms)}) and could not be stopped. It may still be running on the server: check the script for new drafts, and check with an admin before retrying.`;
 
 // In Next.js dev mode, server-side modules can be re-evaluated between
 // requests (Fast Refresh / module invalidation), which would silently reset
@@ -162,6 +185,7 @@ export function startOrJoinImportJob<T>({
     contentKey,
     logicalKey,
     resume,
+    stoppedMessage,
     run,
 }: {
     requestKey: string;
@@ -170,7 +194,15 @@ export function startOrJoinImportJob<T>({
     logicalKey?: string;
     /** A poll for a job already started: never starts one (it would run the import a second time). */
     resume?: boolean;
-    run: () => Promise<T>;
+    /**
+     * For work that runs on another editor (exports): what to say when the watchdog stops this job.
+     * Nothing here is rolled back then — the other editor may still finish — so the run's own errors
+     * (if it returned any) are kept, and this is the fallback. Without it, a stopped job is a local
+     * import that was rolled back, and the person is told nothing was saved.
+     */
+    stoppedMessage?: string;
+    /** The import. `signal` fires when the watchdog stops it (it is also available to the code it calls). */
+    run: (signal: AbortSignal) => Promise<T>;
 }): { status: ImportJobStatus; result?: T } {
     const existing = jobsByContentKey.get(contentKey);
 
@@ -206,10 +238,13 @@ export function startOrJoinImportJob<T>({
     if (logicalKey) pendingByLogicalKey.set(logicalKey, job);
 
     let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     const finalize = (status: "done" | "error", result: T) => {
         if (settled) return;
         settled = true;
         clearTimeout(watchdog);
+        clearTimeout(graceTimer);
         job.status = status;
         job.result = result;
         job.settledAt = Date.now();
@@ -226,17 +261,35 @@ export function startOrJoinImportJob<T>({
     };
 
     const watchdog = setTimeout(() => {
-        finalize("error", {
-            success: false,
-            errors: [
-                `Import is taking longer than expected (over ${Math.round(MAX_JOB_DURATION_MS / 60000)} minutes) and may need manual investigation. It may still be running on the server — check with an admin before retrying.`,
-            ],
-        } as T);
+        logger.error('importJob watchdog: stopping the import', { contentKey, requestKey, afterMs: MAX_JOB_DURATION_MS });
+        controller.abort(IMPORT_JOB_STOPPED_MESSAGE(MAX_JOB_DURATION_MS));
+        // It should end (rolled back) within moments; if it does not, answer anyway and say so.
+        graceTimer = setTimeout(() => {
+            logger.error('importJob watchdog: the import did not stop', { contentKey, requestKey });
+            finalize("error", { success: false, errors: [IMPORT_JOB_NOT_STOPPED_MESSAGE(MAX_JOB_DURATION_MS)] } as T);
+        }, STOP_GRACE_MS);
     }, MAX_JOB_DURATION_MS);
 
-    run()
-        .then((result) => finalize("done", result))
-        .catch((e: any) => finalize("error", { success: false, errors: [e?.message || "Import failed"] } as T));
+    // Whatever it failed with once stopped (a cancelled statement, a rolled-back save...), the person is told
+    // it was stopped. If it finished anyway (it was committing when the limit came), its real result stands.
+    // A remote export is not rolled back when stopped: keep what the run itself said, or say it may still finish.
+    const failedResult = (result: any) => !result || result.success === false || !!result.errors?.length;
+    const stoppedErrors = (result?: any): string[] => {
+        if (!stoppedMessage) return [IMPORT_JOB_STOPPED_MESSAGE(MAX_JOB_DURATION_MS)];
+        return result?.errors?.length ? result.errors : [stoppedMessage];
+    };
+    runCancellable(controller.signal, () => run(controller.signal))
+        .then((result) => {
+            if (controller.signal.aborted && failedResult(result)) {
+                finalize("error", { ...(result as any), success: false, errors: stoppedErrors(result) } as T);
+                return;
+            }
+            finalize("done", result);
+        })
+        .catch((e: any) => finalize("error", {
+            success: false,
+            errors: controller.signal.aborted ? stoppedErrors() : [e?.message || "Import failed"],
+        } as T));
 
     return { status: "pending" };
 }
