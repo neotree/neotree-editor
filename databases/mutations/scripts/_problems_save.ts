@@ -11,6 +11,7 @@ import { removeHexCharacters } from '../../utils'
 import type { DraftOrigin } from './_screens_save';
 import { assertDraftOwner } from "@/lib/server/draft-owner";
 import { queueContentWrite } from "@/lib/server/content-write-lock";
+import { throwIfImportCancelled } from "@/lib/server/import-cancellation";
 import { describeError } from '@/lib/server/db-errors';
 
 export type SaveProblemsData = Partial<ProblemType> & {
@@ -42,6 +43,8 @@ async function _saveProblemsNow({ data, broadcastAction, syncSilently, userId, c
         await assertDraftOwner(userId);
         let index = 0;
         for (const { problemId: itemProblemId, baseRevision: _baseRevision, revision: _revision, ...item } of data) {
+            // an import stopped by its watchdog (outside the per-item catch, so it ends the save)
+            throwIfImportCancelled();
             try {
                 index++;
 

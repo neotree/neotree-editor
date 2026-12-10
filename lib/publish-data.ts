@@ -67,3 +67,32 @@ export function isConfidentialDowngradeDetails(
     && typeof key.name === "string"
   ))
 }
+
+/** A publish stopped by NUID Search fields, with the fields it can link by name. */
+export type NuidSearchPublishDetails = {
+  errors: string[]
+  /** The publish scope it was checked for: 0 your drafts, 1 everyone's. */
+  scope: 0 | 1
+  /** Fields in these drafts that can be linked to the one library key of their name and kind. */
+  relinkable: number
+  scripts: {
+    scriptId: string
+    title: string
+    relinked: { key: string; label: string; fromKeyId: string | null; toKeyId: string; toLabel: string }[]
+    unresolved: { key: string; label: string; reason: "no_match" | "ambiguous" | "no_name" }[]
+  }[]
+  /** Published scripts (no draft) with the same problem, and the fields each can link. */
+  elsewhere: { scriptId: string; title: string; relinkable: number }[]
+  /** Drafts of other users with fields to link: theirs to change. */
+  othersDrafts: { scriptId: string; title: string; relinkable: number }[]
+}
+
+export function isNuidSearchPublishDetails(value: unknown): value is { nuidSearch: NuidSearchPublishDetails } {
+  if (!value || typeof value !== "object") return false
+  const details = (value as { nuidSearch?: Partial<NuidSearchPublishDetails> }).nuidSearch
+  return !!details
+    && Array.isArray(details.errors)
+    && Array.isArray(details.scripts)
+    && Array.isArray(details.elsewhere)
+    && typeof details.relinkable === "number"
+}

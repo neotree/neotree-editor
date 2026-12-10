@@ -331,6 +331,22 @@ export type NuidLibraryKeyFull = NuidLibraryKeyLike & {
 };
 
 /**
+ * The label a field of this key shows. The key's label, unless the key has none of its own
+ * (no label, or one that only repeats its name, e.g. "ReadmissionNUID"): then a field of that
+ * same key keeps the wording it has ("Search Readmission NUID") instead of a bare key name.
+ * A key given a real label later still wins, and a field re-pointed at another key takes that
+ * key's label.
+ */
+export function getNuidFieldLabel(field: NuidSearchFieldLike, libraryKey: NuidLibraryKeyLike): string {
+  const keyName = `${libraryKey.name || ""}`.trim();
+  const keyLabel = `${libraryKey.label || ""}`.trim();
+  const ownLabel = `${field.label || ""}`.trim();
+  const keyLabelIsJustItsName = !keyLabel || keyLabel === keyName;
+  if (keyLabelIsJustItsName && ownLabel && `${field.key || ""}`.trim() === keyName) return `${field.label}`;
+  return `${libraryKey.label || libraryKey.name || ""}`;
+}
+
+/**
  * The field as its library key says it is: everything the key owns (name, label,
  * field type, options, confidentiality) comes from the library; what the page owns
  * (condition, required, role) is left alone. `getKey` resolves the key's option
@@ -348,7 +364,7 @@ export function applyLibraryKeyToNuidField<T extends NuidSearchFieldLike>(
     type,
     keyId: libraryKey.uniqueKey || field.keyId,
     key: `${libraryKey.name || ""}`,
-    label: `${libraryKey.label || libraryKey.name || ""}`,
+    label: getNuidFieldLabel(field, libraryKey),
     confidential: !!libraryKey.confidential,
     confidentialLabelOnly: !!libraryKey.confidentialLabelOnly,
   };
@@ -368,4 +384,100 @@ export function applyLibraryKeyToNuidField<T extends NuidSearchFieldLike>(
   }
 
   return next;
+}
+
+/**
+ * The one library key a field can be linked to by name: the same name, a key NUID Search can
+ * use, and of the field's own kind (a choice stays a choice, a search a search: never a type
+ * change). Null when there is none, or more than one (`ambiguous`).
+ */
+export function findNuidRelinkMatch(
+  field: NuidSearchFieldLike,
+  keys: NuidLibraryKeyFull[],
+): { match: NuidLibraryKeyFull | null; ambiguous: boolean } {
+  const name = `${field?.key || ""}`.trim();
+  if (!name) return { match: null, ambiguous: false };
+  const found = new Map<string, NuidLibraryKeyFull>();
+  for (const k of keys || []) {
+    if (!k || `${k.name || ""}`.trim() !== name) continue;
+    if (getNuidFieldTypeForDataKey(k) !== field.type) continue;
+    const id = `${k.uniqueKey || k.uuid || ""}`;
+    if (id) found.set(id, k);
+  }
+  if (found.size === 1) return { match: Array.from(found.values())[0], ambiguous: false };
+  return { match: null, ambiguous: found.size > 1 };
+}
+
+/** Whether a field needs a link: none, or one to a key this library doesn't have. */
+export function isNuidFieldUnlinked(
+  field: NuidSearchFieldLike,
+  getLibraryKey: (keyId: string) => NuidLibraryKeyFull | null | undefined,
+) {
+  return !field?.keyId || !getLibraryKey(`${field.keyId}`);
+}
+
+export type NuidRelinkChange = {
+  fieldIndex: number;
+  fieldId?: string;
+  key: string;
+  label: string;
+  /** The id the field had: empty when it had none, else one this library doesn't have. */
+  fromKeyId: string | null;
+  toKeyId: string;
+  toName: string;
+  toLabel: string;
+};
+
+export type NuidRelinkUnresolved = {
+  fieldIndex: number;
+  fieldId?: string;
+  key: string;
+  label: string;
+  keyId: string | null;
+  reason: "no_match" | "ambiguous" | "no_name";
+};
+
+/**
+ * Links every NUID Search field that has no library key (no id, or an id from another editor)
+ * to the one library key with its name and kind, and brings it in line with that key. Fields
+ * already linked are left as they are; one that can't be matched safely is reported, never guessed.
+ */
+export function relinkNuidSearchFields<T extends NuidSearchFieldLike & { fieldId?: string | null }>(
+  fields: T[] | null | undefined,
+  opts: {
+    getLibraryKey: (keyId: string) => NuidLibraryKeyFull | null | undefined;
+    /** Library keys that may carry a field's name (any case); filtered exactly here. */
+    candidates: NuidLibraryKeyFull[];
+  },
+): { fields: T[]; relinked: NuidRelinkChange[]; unresolved: NuidRelinkUnresolved[] } {
+  const relinked: NuidRelinkChange[] = [];
+  const unresolved: NuidRelinkUnresolved[] = [];
+  const next = (fields || []).map((field, fieldIndex) => {
+    if (!field || !isNuidFieldUnlinked(field, opts.getLibraryKey)) return field;
+    const describe = {
+      fieldIndex,
+      fieldId: field.fieldId || undefined,
+      key: `${field.key || ""}`,
+      label: `${field.label || ""}`,
+    };
+    if (!`${field.key || ""}`.trim()) {
+      unresolved.push({ ...describe, keyId: field.keyId || null, reason: "no_name" });
+      return field;
+    }
+    const { match, ambiguous } = findNuidRelinkMatch(field, opts.candidates);
+    if (!match?.uniqueKey) {
+      unresolved.push({ ...describe, keyId: field.keyId || null, reason: ambiguous ? "ambiguous" : "no_match" });
+      return field;
+    }
+    const value = applyLibraryKeyToNuidField({ ...field, keyId: match.uniqueKey }, match, opts.getLibraryKey);
+    relinked.push({
+      ...describe,
+      fromKeyId: field.keyId || null,
+      toKeyId: `${match.uniqueKey}`,
+      toName: `${match.name || ""}`,
+      toLabel: `${value.label || ""}`,
+    });
+    return value;
+  });
+  return { fields: next, relinked, unresolved };
 }

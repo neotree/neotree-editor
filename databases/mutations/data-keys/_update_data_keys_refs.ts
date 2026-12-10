@@ -8,7 +8,7 @@ import { dataKeys as dataKeysTable, dataKeysDrafts as dataKeysDraftsTable, diagn
 import { _getScreens, _getDiagnoses, _getProblems } from '@/databases/queries/scripts';
 import { _saveScreens, _saveDiagnoses, _saveProblems, _saveScripts } from '@/databases/mutations/scripts';
 import { DataKey, _getDataKeys } from "@/databases/queries/data-keys";
-import { applyLibraryKeyToNuidField, getNuidFieldTypeForDataKey, type NuidLibraryKeyFull } from "@/lib/nuid-search/fields";
+import { applyLibraryKeyToNuidField, getNuidFieldTypeForDataKey, isNuidFieldUnlinked, relinkNuidSearchFields, type NuidLibraryKeyFull } from "@/lib/nuid-search/fields";
 import type { ScriptField } from "@/types";
 import {
     shouldSyncFieldOwnedOptions,
@@ -22,6 +22,7 @@ import {
     syncScreenReference,
 } from './_update_data_keys_refs.helpers';
 import { escapeLikePattern } from '@/lib/sql-like';
+import { ImportCancelledError, throwIfImportCancelled } from '@/lib/server/import-cancellation';
 
 export type UpdateDataKeysRefsParams = {
     broadcastAction?: boolean;
@@ -71,6 +72,8 @@ type UpdateStats = {
     matchedByLegacyName: number;
     matchedByLegacyLabel: number;
     ambiguousLegacySkips: number;
+    /** NUID Search fields with no library key, linked by name on a script this sync rewrites. */
+    relinkedNuidFields: number;
 };
 
 type AffectedEntity = {
@@ -138,16 +141,16 @@ const parsePositiveInt = (value: string | undefined, fallback: number) => {
 };
 
 const SAVE_CHUNK_SIZE = parsePositiveInt(process.env.DATA_KEYS_REFS_SAVE_CHUNK_SIZE, 50);
-const SAVE_RETRY_CONCURRENCY = parsePositiveInt(process.env.DATA_KEYS_REFS_RETRY_CONCURRENCY, 5);
-// Bounds the OR-clause size of a single candidate query; queries are chunked, never truncated.
-const LIKE_PATTERN_CHUNK_SIZE = parsePositiveInt(process.env.DATA_KEYS_REFS_LIKE_CHUNK_SIZE, 240);
+// How many keys one candidate query looks for; queries are chunked, never truncated. Every chunk scans the
+// tables again, so chunks are large: a pattern is one key, and 1,000 keys cost about a second on a full library.
+const LIKE_PATTERN_CHUNK_SIZE = parsePositiveInt(process.env.DATA_KEYS_REFS_LIKE_CHUNK_SIZE, 1000);
 
-// Chunks within one entity type used to be processed strictly one at a time.
-// A small concurrency here (on top of the 4 entity types already running
-// concurrently via Promise.all below) speeds this up without overwhelming
-// the shared DB pool (postgres-js default of 10 connections, shared with the
-// rest of the app — 4 entity types x 2 chunk-concurrency = up to 8 at once).
-const SAVE_CHUNK_CONCURRENCY = parsePositiveInt(process.env.DATA_KEYS_REFS_SAVE_CHUNK_CONCURRENCY, 2);
+/** A chunk whose save reported errors: thrown inside its savepoint so the savepoint is rolled back. */
+class ChunkSaveFailed extends Error {
+    constructor(public errors: string[]) {
+        super(errors.join(', '));
+    }
+}
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
     if (size <= 0) return [arr];
@@ -158,45 +161,26 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
     return chunks;
 }
 
+/** Rows whose JSON mentions any of the patterns (see buildKeyIdPatterns): one pass over the text per row. */
 function buildLikeClauses(column: SQL, patterns: string[]): SQL | undefined {
     if (!patterns.length) return undefined;
-    const clauses = patterns.map(pattern => sql`${column}::text ILIKE ${pattern}`);
-    if (clauses.length === 1) return clauses[0];
-    return or(...clauses) as SQL;
+    return sql`lower(${column}::text) like any (array[${sql.join(patterns.map(pattern => sql`${pattern}`), sql`, `)}]::text[])`;
 }
 
-
-function buildJsonKeyIdPatterns(uniqueKeys: string[], jsonKeys: string[]) {
-    return uniqueKeys
-        .filter(Boolean)
-        .flatMap((uniqueKey) => {
-            const escapedUniqueKey = escapeLikePattern(uniqueKey);
-            return jsonKeys.flatMap((jsonKey) => ([
-                `%\"${jsonKey}\":\"${escapedUniqueKey}\"%`,
-                `%\"${jsonKey}\": \"${escapedUniqueKey}\"%`,
-                `%\"${jsonKey}\"%\"${escapedUniqueKey}\"%`,
-                `%${escapeLikePattern(jsonKey)}%${escapedUniqueKey}%`,
-            ]));
-        });
-}
-
-async function mapWithConcurrency<T>(
-    items: T[],
-    concurrency: number,
-    fn: (item: T) => Promise<void>,
-) {
-    const workers = Math.max(1, Math.min(concurrency, items.length || 1));
-    let index = 0;
-
-    async function runWorker() {
-        while (index < items.length) {
-            const current = items[index];
-            index++;
-            await fn(current);
-        }
-    }
-
-    await Promise.all(Array.from({ length: workers }).map(() => runWorker()));
+/**
+ * One pattern per key: the rows whose JSON mentions the key's id anywhere. These queries only pick which
+ * scripts to load; the references themselves are matched exactly afterwards, so a wider net is harmless.
+ *
+ * This used to build four case-insensitive patterns for each of the seven reference properties (28 per
+ * key), OR-ed together over the whole JSON of every row: about 1.2 s per key on a full library, so an
+ * import saving a few hundred keys spent many minutes here alone (all of it holding the editor's write
+ * lock). Every one of those patterns contained the key id, so they found nothing this does not.
+ */
+function buildKeyIdPatterns(uniqueKeys: string[]) {
+    return Array.from(new Set(uniqueKeys
+        .map((uniqueKey) => `${uniqueKey || ''}`.trim().toLowerCase())
+        .filter(Boolean)))
+        .map((uniqueKey) => `%${escapeLikePattern(uniqueKey)}%`);
 }
 
 export async function _updateDataKeysRefs({
@@ -234,6 +218,7 @@ export async function _updateDataKeysRefs({
             matchedByLegacyName: 0,
             matchedByLegacyLabel: 0,
             ambiguousLegacySkips: 0,
+            relinkedNuidFields: 0,
         };
 
         const byUniqueKey = new Map<string, DataKey>();
@@ -361,23 +346,11 @@ export async function _updateDataKeysRefs({
                 if (row.uniqueKey) nuidParentUniqueKeys.add(`${row.uniqueKey}`);
             });
         }
-        const nuidScriptLikePatterns = Array.from(new Set([
-            ...buildJsonKeyIdPatterns(Array.from(nuidParentUniqueKeys), ['keyId']),
-        ]));
+        const nuidScriptLikePatterns = buildKeyIdPatterns(Array.from(nuidParentUniqueKeys));
 
-        const screenJsonReferenceKeys = [
-            'keyId',
-            'refKeyId',
-            'minDateKeyId',
-            'maxDateKeyId',
-            'minTimeKeyId',
-            'maxTimeKeyId',
-            'refIdDataKey',
-        ];
-        const keyIdPatterns = buildJsonKeyIdPatterns(changedUniqueKeys, screenJsonReferenceKeys);
-        const likePatterns = Array.from(new Set([
-            ...keyIdPatterns,
-        ]));
+        // Any reference property (keyId, refKeyId, min/max date and time keys, refIdDataKey) holds the key's
+        // id, so looking for the id finds them all.
+        const likePatterns = buildKeyIdPatterns(changedUniqueKeys);
         // Chunked so every key is covered no matter how many are updated at once;
         // truncating the pattern list would silently skip references.
         const likePatternChunks = chunkArray(likePatterns, LIKE_PATTERN_CHUNK_SIZE);
@@ -424,6 +397,7 @@ export async function _updateDataKeysRefs({
         }
 
         for (const patternChunk of likePatternChunks) {
+            throwIfImportCancelled();
             const chunkCandidates = await Promise.all([
                 executor
                     .select({ scriptId: screens.scriptId })
@@ -483,7 +457,8 @@ export async function _updateDataKeysRefs({
         }
 
         // Scripts whose NUID dropdowns sit on a parent of a changed key (their options are rebuilt below).
-        const nuidOnlyPatterns = nuidScriptLikePatterns.filter((pattern) => !likePatterns.includes(pattern));
+        const searchedPatterns = new Set(likePatterns);
+        const nuidOnlyPatterns = nuidScriptLikePatterns.filter((pattern) => !searchedPatterns.has(pattern));
         for (const patternChunk of chunkArray(nuidOnlyPatterns, LIKE_PATTERN_CHUNK_SIZE)) {
             const chunkCandidates = await Promise.all([
                 executor
@@ -610,6 +585,13 @@ export async function _updateDataKeysRefs({
             [...(parentsRes.data || []), ...(optionsByUniqueKey.data || []), ...(optionsByUuid.data || [])].forEach((k) => {
                 if (k.uniqueKey) nuidLibraryIndex.set(`${k.uniqueKey}`, k);
                 if (k.uuid) nuidLibraryIndex.set(`${k.uuid}`, k);
+            });
+        }
+        // A dry run has not saved the keys yet: they are the library as it will be (a new key included).
+        if (dryRun) {
+            dataKeys.forEach((k) => {
+                if (k?.uniqueKey) nuidLibraryIndex.set(`${k.uniqueKey}`, k as DataKey);
+                if (k?.uuid) nuidLibraryIndex.set(`${k.uuid}`, k as DataKey);
             });
         }
         const getNuidLibraryKey = (id: string) => nuidLibraryIndex.get(id) as NuidLibraryKeyFull | undefined;
@@ -990,7 +972,7 @@ export async function _updateDataKeysRefs({
             };
         }).filter(d => !!d.updated).map(({ updated, ...d }) => d);
 
-        const scriptRecordsUpdatedData: NuidSearchScriptSource[] = scriptRecords.map(script => {
+        let scriptRecordsUpdatedData: NuidSearchScriptSource[] = scriptRecords.map(script => {
             let updated = false;
 
             const nuidSearchFields = script.nuidSearchFields.map((field, fieldIndex) => {
@@ -1041,6 +1023,84 @@ export async function _updateDataKeysRefs({
                 updated,
             };
         }).filter(s => !!s.updated).map(({ updated, ...s }) => s);
+
+        // A script this sync rewrites gets a draft, and a publish checks every NUID Search field on a
+        // drafted script. Fields with no library key (no id, or an id another editor's import left behind)
+        // would then block the publish though this sync never touched them: link each to the one library key
+        // with its name and kind, as the NUID Search page's own fix does. Anything ambiguous is left alone.
+        if (scriptRecordsUpdatedData.length) {
+            const fieldsOf = scriptRecordsUpdatedData.flatMap(script => script.nuidSearchFields);
+            // keys being saved count as in the library (a dry run has not written them yet)
+            const incoming = dataKeys.filter(k => k?.uniqueKey) as DataKey[];
+            const relinkIndex = new Map<string, DataKey>();
+            const indexKey = (k: DataKey) => {
+                if (k.uniqueKey) relinkIndex.set(`${k.uniqueKey}`, k);
+                if (k.uuid) relinkIndex.set(`${k.uuid}`, k);
+            };
+            const linkedIds = Array.from(new Set(fieldsOf.map(f => `${f?.keyId || ''}`.trim()).filter(Boolean)));
+            if (linkedIds.length) {
+                const linkedRes = await _getDataKeys({ uniqueKeys: linkedIds, client: executor });
+                if (linkedRes.errors?.length) return { success: false, errors: linkedRes.errors, info: stats };
+                (linkedRes.data || []).forEach(indexKey);
+            }
+            nuidLibraryIndex.forEach(k => indexKey(k));
+            incoming.forEach(indexKey);
+
+            const isLinked = (keyId: string) => relinkIndex.get(keyId) as NuidLibraryKeyFull | undefined;
+            const unlinkedNames = Array.from(new Set(fieldsOf
+                .filter(f => f && isNuidFieldUnlinked(f, isLinked))
+                .map(f => `${f.key || ''}`.trim())
+                .filter(Boolean)));
+
+            if (unlinkedNames.length) {
+                const namedRes = await _getDataKeys({ names: unlinkedNames, client: executor });
+                if (namedRes.errors?.length) return { success: false, errors: namedRes.errors, info: stats };
+                const incomingByKey = new Map(incoming.map(k => [`${k.uniqueKey}`, k]));
+                // the library as it will be: a key being saved replaces its stored version
+                const candidates = [
+                    ...(namedRes.data || []).filter(k => !incomingByKey.has(`${k.uniqueKey}`)),
+                    ...incoming,
+                ] as DataKey[];
+                // a choice takes its key's options, so they are loaded too
+                const optionIds = Array.from(new Set(candidates.flatMap(k => k.options || []).map(id => `${id}`)))
+                    .filter(id => !relinkIndex.has(id));
+                if (optionIds.length) {
+                    const [byUniqueKey, byUuid] = await Promise.all([
+                        _getDataKeys({ uniqueKeys: optionIds, client: executor }),
+                        _getDataKeys({ dataKeysIds: optionIds, client: executor }),
+                    ]);
+                    const optionErrors = [...(byUniqueKey.errors || []), ...(byUuid.errors || [])];
+                    if (optionErrors.length) return { success: false, errors: optionErrors, info: stats };
+                    [...(byUniqueKey.data || []), ...(byUuid.data || [])].forEach(k => { if (!relinkIndex.has(`${k.uniqueKey}`)) indexKey(k); });
+                }
+                candidates.forEach(indexKey);
+                const getKey = (id: string) => relinkIndex.get(id) as NuidLibraryKeyFull | undefined;
+
+                scriptRecordsUpdatedData = scriptRecordsUpdatedData.map(script => {
+                    const res = relinkNuidSearchFields(script.nuidSearchFields, {
+                        getLibraryKey: getKey,
+                        candidates: candidates as NuidLibraryKeyFull[],
+                    });
+                    if (!res.relinked.length) return script;
+                    stats.relinkedNuidFields += res.relinked.length;
+                    res.relinked.forEach(change => {
+                        const value = res.fields[change.fieldIndex];
+                        addUsage({
+                            id: change.fieldId || `${script.scriptId}:nuidSearchField:${change.fieldIndex}`,
+                            kind: 'script_nuid_search_field',
+                            title: value.label && value.key && value.label !== value.key
+                                ? `${value.label} (${value.key})`
+                                : (value.label || value.key || `${change.fieldIndex + 1}`),
+                            location: 'NUID search',
+                            scriptId: script.scriptId,
+                            scriptTitle: script.scriptTitle,
+                            fieldIndex: change.fieldIndex,
+                        });
+                    });
+                    return { ...script, nuidSearchFields: res.fields };
+                });
+            }
+        }
 
         stats.updatedScreens = screensUpdatedData.length;
         stats.updatedDiagnoses = diagnosesUpdatedData.length;
@@ -1136,91 +1196,89 @@ export async function _updateDataKeysRefs({
         };
         onProgress?.('updating', 0, totalToSave);
 
-        const saveDiagnosesTask = async () => {
-            await mapWithConcurrency(chunkArray(diagnosesUpdatedData, SAVE_CHUNK_SIZE), SAVE_CHUNK_CONCURRENCY, async (chunk) => {
-                const res = await _saveDiagnoses({ data: chunk, userId, draftOrigin, client: executor });
-                if (res.errors?.length) {
-                    stats.chunkRetries++;
-                    await mapWithConcurrency(chunk, SAVE_RETRY_CONCURRENCY, async (diagnosis) => {
-                        const singleRes = await _saveDiagnoses({ data: [diagnosis], userId, draftOrigin, client: executor });
-                        if (singleRes.errors?.length) {
-                            saveErrors.push(...singleRes.errors.map(e => `[diagnosis:${diagnosis.diagnosisId}] ${e}`));
-                        } else {
-                            stats.savedDiagnoses++;
-                        }
-                    });
-                } else {
-                    stats.savedDiagnoses += chunk.length;
-                }
-                reportSaved(chunk.length);
-            });
+        // Each chunk is saved in its own savepoint. When one fails, only that chunk is rolled back and it is
+        // saved again one entity at a time (each in its own savepoint), so the failure is reported against
+        // the entity that caused it and the rest still go in.
+        //
+        // This used to retry straight away on the same transaction. After a database error Postgres refuses
+        // every further statement in that transaction ("current transaction is aborted"), so every retry
+        // failed with that message and the real error was thrown away. Chunks also ran concurrently on the
+        // one connection a transaction has (so nothing actually ran in parallel); savepoints cannot
+        // interleave, so they now run one after the other.
+        const saveInSavepoint = async (save: (tx: DbOrTransaction) => Promise<{ errors?: string[] }>): Promise<string[] | null> => {
+            try {
+                await executor.transaction(async (savepoint) => {
+                    const res = await save(savepoint);
+                    if (res.errors?.length) throw new ChunkSaveFailed(res.errors);
+                });
+                return null;
+            } catch (e: any) {
+                if (e instanceof ImportCancelledError) throw e;
+                // Stopped mid-save: the save helpers report that (and a cancelled statement) as ordinary
+                // errors. Do not retry item by item: end the whole save here, so it rolls back.
+                throwIfImportCancelled();
+                return e instanceof ChunkSaveFailed ? e.errors : [e?.message || 'The save failed'];
+            }
         };
 
-        const saveProblemsTask = async () => {
-            await mapWithConcurrency(chunkArray(problemsUpdatedData, SAVE_CHUNK_SIZE), SAVE_CHUNK_CONCURRENCY, async (chunk) => {
-                const res = await _saveProblems({ data: chunk, userId, draftOrigin, client: executor });
-                if (res.errors?.length) {
-                    stats.chunkRetries++;
-                    await mapWithConcurrency(chunk, SAVE_RETRY_CONCURRENCY, async (problem) => {
-                        const singleRes = await _saveProblems({ data: [problem], userId, draftOrigin, client: executor });
-                        if (singleRes.errors?.length) {
-                            saveErrors.push(...singleRes.errors.map(e => `[problem:${problem.problemId}] ${e}`));
-                        } else {
-                            stats.savedProblems++;
-                        }
-                    });
+        const saveEntities = async <T,>({ items, kind, idOf, save, onSaved }: {
+            items: T[];
+            kind: string;
+            idOf: (item: T) => string;
+            save: (data: T[], tx: DbOrTransaction) => Promise<{ errors?: string[] }>;
+            onSaved: (count: number) => void;
+        }) => {
+            for (const chunk of chunkArray(items, SAVE_CHUNK_SIZE)) {
+                // an import stopped by its watchdog: not caught below, so the whole save fails and rolls back
+                throwIfImportCancelled();
+                const chunkErrors = await saveInSavepoint((tx) => save(chunk, tx));
+                if (!chunkErrors) {
+                    onSaved(chunk.length);
                 } else {
-                    stats.savedProblems += chunk.length;
+                    stats.chunkRetries++;
+                    for (const item of chunk) {
+                        const itemErrors = await saveInSavepoint((tx) => save([item], tx));
+                        if (itemErrors) saveErrors.push(...itemErrors.map(e => `[${kind}:${idOf(item)}] ${e}`));
+                        else onSaved(1);
+                    }
                 }
                 reportSaved(chunk.length);
-            });
+            }
         };
 
-        const saveScreensTask = async () => {
-            await mapWithConcurrency(chunkArray(screensUpdatedData, SAVE_CHUNK_SIZE), SAVE_CHUNK_CONCURRENCY, async (chunk) => {
-                const res = await _saveScreens({ data: chunk, userId, draftOrigin, client: executor });
-                if (res.errors?.length) {
-                    stats.chunkRetries++;
-                    await mapWithConcurrency(chunk, SAVE_RETRY_CONCURRENCY, async (screen) => {
-                        const singleRes = await _saveScreens({ data: [screen], userId, draftOrigin, client: executor });
-                        if (singleRes.errors?.length) {
-                            saveErrors.push(...singleRes.errors.map(e => `[screen:${screen.screenId}] ${e}`));
-                        } else {
-                            stats.savedScreens++;
-                        }
-                    });
-                } else {
-                    stats.savedScreens += chunk.length;
-                }
-                reportSaved(chunk.length);
-            });
-        };
+        const toScriptPayload = (script: NuidSearchScriptSource) => ({
+            scriptId: script.scriptId,
+            nuidSearchFields: script.nuidSearchFields,
+        });
 
-        const saveScriptRecordsTask = async () => {
-            const toPayload = (script: NuidSearchScriptSource) => ({
-                scriptId: script.scriptId,
-                nuidSearchFields: script.nuidSearchFields,
-            });
-            await mapWithConcurrency(chunkArray(scriptRecordsUpdatedData, SAVE_CHUNK_SIZE), SAVE_CHUNK_CONCURRENCY, async (chunk) => {
-                const res = await _saveScripts({ data: chunk.map(toPayload), userId, draftOrigin, client: executor });
-                if (res.errors?.length) {
-                    stats.chunkRetries++;
-                    await mapWithConcurrency(chunk, SAVE_RETRY_CONCURRENCY, async (script) => {
-                        const singleRes = await _saveScripts({ data: [toPayload(script)], userId, draftOrigin, client: executor });
-                        if (singleRes.errors?.length) {
-                            saveErrors.push(...singleRes.errors.map(e => `[script:${script.scriptId}] ${e}`));
-                        } else {
-                            stats.savedScriptRecords++;
-                        }
-                    });
-                } else {
-                    stats.savedScriptRecords += chunk.length;
-                }
-                reportSaved(chunk.length);
-            });
-        };
-
-        await Promise.all([saveDiagnosesTask(), saveProblemsTask(), saveScreensTask(), saveScriptRecordsTask()]);
+        await saveEntities({
+            items: diagnosesUpdatedData,
+            kind: 'diagnosis',
+            idOf: (diagnosis) => diagnosis.diagnosisId,
+            save: (data, tx) => _saveDiagnoses({ data, userId, draftOrigin, client: tx }),
+            onSaved: (count) => { stats.savedDiagnoses += count; },
+        });
+        await saveEntities({
+            items: problemsUpdatedData,
+            kind: 'problem',
+            idOf: (problem) => problem.problemId,
+            save: (data, tx) => _saveProblems({ data, userId, draftOrigin, client: tx }),
+            onSaved: (count) => { stats.savedProblems += count; },
+        });
+        await saveEntities({
+            items: screensUpdatedData,
+            kind: 'screen',
+            idOf: (screen) => screen.screenId,
+            save: (data, tx) => _saveScreens({ data, userId, draftOrigin, client: tx }),
+            onSaved: (count) => { stats.savedScreens += count; },
+        });
+        await saveEntities({
+            items: scriptRecordsUpdatedData,
+            kind: 'script',
+            idOf: (script) => script.scriptId,
+            save: (data, tx) => _saveScripts({ data: data.map(toScriptPayload), userId, draftOrigin, client: tx }),
+            onSaved: (count) => { stats.savedScriptRecords += count; },
+        });
 
         if (saveErrors.length) {
             return {
