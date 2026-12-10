@@ -1,5 +1,6 @@
 import { fractionFieldPatch } from "@/lib/fraction-data-keys";
 import { v4 as uuidv4 } from "uuid";
+import { getNuidFieldLabel } from "@/lib/nuid-search/fields";
 
 import type { DataKey } from "@/databases/queries/data-keys";
 import type { ScriptItem, ScriptField } from "@/types";
@@ -188,6 +189,8 @@ export function syncNuidSearchFieldReference(current: ScriptField, dataKey?: Dat
 
     const value: ScriptField = {
         ...synced.value,
+        // a key whose label only repeats its name leaves the field's own wording (as the NUID page and publish check do)
+        label: getNuidFieldLabel(current, dataKey),
         optional: current.optional,
     };
 

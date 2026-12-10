@@ -8,7 +8,7 @@ import { dataKeys as dataKeysTable, dataKeysDrafts as dataKeysDraftsTable, diagn
 import { _getScreens, _getDiagnoses, _getProblems } from '@/databases/queries/scripts';
 import { _saveScreens, _saveDiagnoses, _saveProblems, _saveScripts } from '@/databases/mutations/scripts';
 import { DataKey, _getDataKeys } from "@/databases/queries/data-keys";
-import { applyLibraryKeyToNuidField, getNuidFieldTypeForDataKey, type NuidLibraryKeyFull } from "@/lib/nuid-search/fields";
+import { applyLibraryKeyToNuidField, getNuidFieldTypeForDataKey, isNuidFieldUnlinked, relinkNuidSearchFields, type NuidLibraryKeyFull } from "@/lib/nuid-search/fields";
 import type { ScriptField } from "@/types";
 import {
     shouldSyncFieldOwnedOptions,
@@ -72,6 +72,8 @@ type UpdateStats = {
     matchedByLegacyName: number;
     matchedByLegacyLabel: number;
     ambiguousLegacySkips: number;
+    /** NUID Search fields with no library key, linked by name on a script this sync rewrites. */
+    relinkedNuidFields: number;
 };
 
 type AffectedEntity = {
@@ -216,6 +218,7 @@ export async function _updateDataKeysRefs({
             matchedByLegacyName: 0,
             matchedByLegacyLabel: 0,
             ambiguousLegacySkips: 0,
+            relinkedNuidFields: 0,
         };
 
         const byUniqueKey = new Map<string, DataKey>();
@@ -582,6 +585,13 @@ export async function _updateDataKeysRefs({
             [...(parentsRes.data || []), ...(optionsByUniqueKey.data || []), ...(optionsByUuid.data || [])].forEach((k) => {
                 if (k.uniqueKey) nuidLibraryIndex.set(`${k.uniqueKey}`, k);
                 if (k.uuid) nuidLibraryIndex.set(`${k.uuid}`, k);
+            });
+        }
+        // A dry run has not saved the keys yet: they are the library as it will be (a new key included).
+        if (dryRun) {
+            dataKeys.forEach((k) => {
+                if (k?.uniqueKey) nuidLibraryIndex.set(`${k.uniqueKey}`, k as DataKey);
+                if (k?.uuid) nuidLibraryIndex.set(`${k.uuid}`, k as DataKey);
             });
         }
         const getNuidLibraryKey = (id: string) => nuidLibraryIndex.get(id) as NuidLibraryKeyFull | undefined;
@@ -962,7 +972,7 @@ export async function _updateDataKeysRefs({
             };
         }).filter(d => !!d.updated).map(({ updated, ...d }) => d);
 
-        const scriptRecordsUpdatedData: NuidSearchScriptSource[] = scriptRecords.map(script => {
+        let scriptRecordsUpdatedData: NuidSearchScriptSource[] = scriptRecords.map(script => {
             let updated = false;
 
             const nuidSearchFields = script.nuidSearchFields.map((field, fieldIndex) => {
@@ -1013,6 +1023,84 @@ export async function _updateDataKeysRefs({
                 updated,
             };
         }).filter(s => !!s.updated).map(({ updated, ...s }) => s);
+
+        // A script this sync rewrites gets a draft, and a publish checks every NUID Search field on a
+        // drafted script. Fields with no library key (no id, or an id another editor's import left behind)
+        // would then block the publish though this sync never touched them: link each to the one library key
+        // with its name and kind, as the NUID Search page's own fix does. Anything ambiguous is left alone.
+        if (scriptRecordsUpdatedData.length) {
+            const fieldsOf = scriptRecordsUpdatedData.flatMap(script => script.nuidSearchFields);
+            // keys being saved count as in the library (a dry run has not written them yet)
+            const incoming = dataKeys.filter(k => k?.uniqueKey) as DataKey[];
+            const relinkIndex = new Map<string, DataKey>();
+            const indexKey = (k: DataKey) => {
+                if (k.uniqueKey) relinkIndex.set(`${k.uniqueKey}`, k);
+                if (k.uuid) relinkIndex.set(`${k.uuid}`, k);
+            };
+            const linkedIds = Array.from(new Set(fieldsOf.map(f => `${f?.keyId || ''}`.trim()).filter(Boolean)));
+            if (linkedIds.length) {
+                const linkedRes = await _getDataKeys({ uniqueKeys: linkedIds, client: executor });
+                if (linkedRes.errors?.length) return { success: false, errors: linkedRes.errors, info: stats };
+                (linkedRes.data || []).forEach(indexKey);
+            }
+            nuidLibraryIndex.forEach(k => indexKey(k));
+            incoming.forEach(indexKey);
+
+            const isLinked = (keyId: string) => relinkIndex.get(keyId) as NuidLibraryKeyFull | undefined;
+            const unlinkedNames = Array.from(new Set(fieldsOf
+                .filter(f => f && isNuidFieldUnlinked(f, isLinked))
+                .map(f => `${f.key || ''}`.trim())
+                .filter(Boolean)));
+
+            if (unlinkedNames.length) {
+                const namedRes = await _getDataKeys({ names: unlinkedNames, client: executor });
+                if (namedRes.errors?.length) return { success: false, errors: namedRes.errors, info: stats };
+                const incomingByKey = new Map(incoming.map(k => [`${k.uniqueKey}`, k]));
+                // the library as it will be: a key being saved replaces its stored version
+                const candidates = [
+                    ...(namedRes.data || []).filter(k => !incomingByKey.has(`${k.uniqueKey}`)),
+                    ...incoming,
+                ] as DataKey[];
+                // a choice takes its key's options, so they are loaded too
+                const optionIds = Array.from(new Set(candidates.flatMap(k => k.options || []).map(id => `${id}`)))
+                    .filter(id => !relinkIndex.has(id));
+                if (optionIds.length) {
+                    const [byUniqueKey, byUuid] = await Promise.all([
+                        _getDataKeys({ uniqueKeys: optionIds, client: executor }),
+                        _getDataKeys({ dataKeysIds: optionIds, client: executor }),
+                    ]);
+                    const optionErrors = [...(byUniqueKey.errors || []), ...(byUuid.errors || [])];
+                    if (optionErrors.length) return { success: false, errors: optionErrors, info: stats };
+                    [...(byUniqueKey.data || []), ...(byUuid.data || [])].forEach(k => { if (!relinkIndex.has(`${k.uniqueKey}`)) indexKey(k); });
+                }
+                candidates.forEach(indexKey);
+                const getKey = (id: string) => relinkIndex.get(id) as NuidLibraryKeyFull | undefined;
+
+                scriptRecordsUpdatedData = scriptRecordsUpdatedData.map(script => {
+                    const res = relinkNuidSearchFields(script.nuidSearchFields, {
+                        getLibraryKey: getKey,
+                        candidates: candidates as NuidLibraryKeyFull[],
+                    });
+                    if (!res.relinked.length) return script;
+                    stats.relinkedNuidFields += res.relinked.length;
+                    res.relinked.forEach(change => {
+                        const value = res.fields[change.fieldIndex];
+                        addUsage({
+                            id: change.fieldId || `${script.scriptId}:nuidSearchField:${change.fieldIndex}`,
+                            kind: 'script_nuid_search_field',
+                            title: value.label && value.key && value.label !== value.key
+                                ? `${value.label} (${value.key})`
+                                : (value.label || value.key || `${change.fieldIndex + 1}`),
+                            location: 'NUID search',
+                            scriptId: script.scriptId,
+                            scriptTitle: script.scriptTitle,
+                            fieldIndex: change.fieldIndex,
+                        });
+                    });
+                    return { ...script, nuidSearchFields: res.fields };
+                });
+            }
+        }
 
         stats.updatedScreens = screensUpdatedData.length;
         stats.updatedDiagnoses = diagnosesUpdatedData.length;
