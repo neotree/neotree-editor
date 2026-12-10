@@ -601,7 +601,7 @@ export const uploadRemoteFiles = async ({
 
         if (throwError && errors?.length) throw new Error(errors .join(', '));
 
-        return { data, time, };
+        return { data, time, ...(errors.length ? { errors } : {}), };
     } catch(e: any) {
         if (throwError) throw e;
         return { data: {}, errors: [describeError(e, 'the source editor')], time, };

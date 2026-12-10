@@ -2347,6 +2347,24 @@ export async function getScriptsWithConditionErrors(opts?: { scriptIds?: string[
     }
 }
 
+/**
+ * A file an entity being saved refers to: the copy this import already made (uploadRemoteFiles), or, outside
+ * a transaction, a copy made now. Inside a transaction there is no network call: it held the transaction and
+ * this editor's write lock open for as long as the other editor took to answer, per image (up to
+ * REMOTE_EDITOR_TIMEOUT_MS each), and it only retried files the import had already failed to copy.
+ */
+async function resolveReferencedFile(
+    file: any,
+    uploadedFiles: Awaited<ReturnType<typeof uploadRemoteFiles>>['data'],
+    inTransaction: boolean,
+) {
+    if (!file) return file;
+    const uploaded = uploadedFiles[file.fileId || file.data];
+    if (uploaded) return uploaded;
+    if (inTransaction) return file;
+    return (await uploadReferencedFileIfMissing(file)).file;
+}
+
 async function saveScriptScreens({
     screens,
     scriptId,
@@ -2413,37 +2431,8 @@ async function saveScriptScreens({
             if (preserveScreensIds && _ignoreScreenId) screenId = _ignoreScreenId;
 
             try {
-                if (s.image1) {
-                    if (uploadedFiles[s.image1.fileId || s.image1.data]) {
-                        s.image1 = uploadedFiles[s.image1.fileId || s.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image1);
-                        s.image1 = res.file;
-                    }
-                }
-                if (s.image2) {
-                    if (uploadedFiles[s.image2.fileId || s.image2.data]) {
-                        s.image2 = uploadedFiles[s.image2.fileId || s.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image2);
-                        s.image2 = res.file;
-                    }
-                }
-                if (s.image3) {
-                    if (uploadedFiles[s.image3.fileId || s.image3.data]) {
-                        s.image3 = uploadedFiles[s.image3.fileId || s.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image3);
-                        s.image3 = res.file;
-                    }
-                }
-                if (s.contentTextImage) {
-                    if (uploadedFiles[s.contentTextImage.fileId || s.contentTextImage.data]) {
-                        s.contentTextImage = uploadedFiles[s.contentTextImage.fileId || s.contentTextImage.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.contentTextImage);
-                        s.contentTextImage = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3', 'contentTextImage'] as const) {
+                    if (s[prop]) s[prop] = await resolveReferencedFile(s[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -2546,29 +2535,8 @@ async function saveScriptDiagnoses({
             if (preserveDiagnosesIds && _ignoreDiagnosisId) diagnosisId = _ignoreDiagnosisId;
 
             try {
-                if (d.image1) {
-                    if (uploadedFiles[d.image1.fileId || d.image1.data]) {
-                        d.image1 = uploadedFiles[d.image1.fileId || d.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image1);
-                        d.image1 = res.file;
-                    }
-                }
-                if (d.image2) {
-                    if (uploadedFiles[d.image2.fileId || d.image2.data]) {
-                        d.image2 = uploadedFiles[d.image2.fileId || d.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image2);
-                        d.image2 = res.file;
-                    }
-                }
-                if (d.image3) {
-                    if (uploadedFiles[d.image3.fileId || d.image3.data]) {
-                        d.image3 = uploadedFiles[d.image3.fileId || d.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image3);
-                        d.image3 = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3'] as const) {
+                    if (d[prop]) d[prop] = await resolveReferencedFile(d[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -2668,29 +2636,8 @@ async function saveScriptProblems({
             if (preserveProblemsIds && _ignoreProblemId) problemId = _ignoreProblemId;
 
             try {
-                if (d.image1) {
-                    if (uploadedFiles[d.image1.fileId || d.image1.data]) {
-                        d.image1 = uploadedFiles[d.image1.fileId || d.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image1);
-                        d.image1 = res.file;
-                    }
-                }
-                if (d.image2) {
-                    if (uploadedFiles[d.image2.fileId || d.image2.data]) {
-                        d.image2 = uploadedFiles[d.image2.fileId || d.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image2);
-                        d.image2 = res.file;
-                    }
-                }
-                if (d.image3) {
-                    if (uploadedFiles[d.image3.fileId || d.image3.data]) {
-                        d.image3 = uploadedFiles[d.image3.fileId || d.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image3);
-                        d.image3 = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3'] as const) {
+                    if (d[prop]) d[prop] = await resolveReferencedFile(d[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -3927,6 +3874,12 @@ async function copyScriptsInternal(params?: {
                     remoteSiteId: fromRemoteSiteId,
                 });
                 importedFiles = uploadRes.data;
+                // The import goes on without these: the screens keep pointing at wherever the file is stored now
+                // (the source editor, or another editor the source took it from).
+                const fileErrors = Array.from(new Set(uploadRes.errors || []));
+                if (fileErrors.length) {
+                    warnings.push(`Some images could not be copied to this editor, so they still point to where they are stored: ${fileErrors.slice(0, 5).join('; ')}${fileErrors.length > 5 ? ` (and ${fileErrors.length - 5} more)` : ''}`);
+                }
             }
 
             timings['remote_fetch'] = importedDataKeysRes.time + res.time;

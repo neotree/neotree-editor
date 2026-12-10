@@ -1,0 +1,73 @@
+import queryString from "query-string";
+
+import logger from "@/lib/logger";
+import { getSiteAxiosClient } from "@/lib/axios";
+import { _saveFile } from "@/databases/mutations/files";
+import { _getFileByFileId, _getFullFileByFileId } from "@/databases/queries/files";
+import { _getSites } from "@/databases/queries/sites";
+
+export type CopyFileFromSiteResult = {
+    data: null | {
+        fileURL: string;
+        fileId: string;
+    };
+    errors?: string[];
+};
+
+/** The address a file has on this editor. */
+export function localFileURL(fileId: string, metadata?: unknown) {
+    let q = queryString.stringify({ ...(metadata as object || {}) });
+    q = !q ? '' : `?${q}`;
+    return [process.env.NEXT_PUBLIC_APP_URL, `/files/${fileId}${q}`].join('');
+}
+
+/**
+ * Copy a file from another editor (one of this editor's sites) into this one, unless it is here already.
+ * Returns the file's address ON THIS EDITOR.
+ *
+ * Server-only and unchecked: callers decide who may do this (the uploadFileFromSite action and its route
+ * require a signed-in user or an API key; an import has already checked its own permission). It used to be
+ * reached only through an unauthenticated route that the import called over HTTP on its own public address.
+ */
+export async function copyFileFromSite({ fileId, siteURL }: { fileId: string; siteURL: string; }): Promise<CopyFileFromSiteResult> {
+    try {
+        if (!fileId) throw new Error('Missing fileId');
+        if (!siteURL) throw new Error('Missing siteURL');
+
+        const fileExists = await _getFileByFileId(fileId);
+        if (fileExists.errors) throw new Error(fileExists.errors.join(', '));
+        if (fileExists?.data) {
+            return { data: { fileId, fileURL: localFileURL(fileId, fileExists.data.metadata), }, };
+        }
+
+        // A file address has no trailing slash; a site may have been saved with one.
+        const link = siteURL.replace(/\/+$/, '');
+        const sites = await _getSites({ links: [link, `${link}/`], });
+        if (sites.errors) throw new Error(sites.errors.join(', '));
+        const [site] = sites.data;
+        if (!site) throw new Error(`Site (${siteURL}) was not found!`);
+
+        const axios = await getSiteAxiosClient({ baseURL: site.link, apiKey: site.apiKey, });
+        const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${fileId}/download`);
+        const downloadedFile = downloadedFileRes.data;
+
+        if (downloadedFile.errors) throw new Error(downloadedFile.errors.join(', '));
+        if (!downloadedFile.data) return { errors: ['File not found'], data: null, };
+
+        await _saveFile({
+            fileId,
+            data: downloadedFile.data.data,
+            filename: downloadedFile.data.filename,
+            size: downloadedFile.data.size,
+            contentType: downloadedFile.data.contentType,
+            metadata: { ...(downloadedFile.data.metadata as object) },
+        });
+
+        // The copy is here now: point at it. This used to return the other editor's address, so a file copied
+        // by an import kept being served from (and depending on) the editor it came from.
+        return { data: { fileId, fileURL: localFileURL(fileId, downloadedFile.data.metadata), }, };
+    } catch (e: any) {
+        logger.error('copyFileFromSite ERROR', e.message);
+        return { data: null, errors: [e.message], };
+    }
+}
