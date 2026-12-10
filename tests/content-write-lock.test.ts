@@ -115,6 +115,9 @@ async function jobTests() {
     const params = { userId: "u1", fromRemoteSiteId: "s1", scriptsIds: ["a"], overWriteScriptWithId: "t", overwriteDataKeys: false, dryRun: false };
     assert.notEqual(buildImportContentKey({ ...params, requestKey: "r1" }), buildImportContentKey({ ...params, requestKey: "r2" }));
     assert.equal(buildImportLogicalKey({ ...params, requestKey: "r1" }), buildImportLogicalKey({ ...params, requestKey: "r2" }));
+    // the confidentiality choices change what is imported: a different choice is a different import (order-free)
+    assert.notEqual(buildImportLogicalKey(params), buildImportLogicalKey({ ...params, lowerConfidentiality: ["k1"] }));
+    assert.equal(buildImportLogicalKey({ ...params, lowerConfidentiality: ["k2", "k1"] }), buildImportLogicalKey({ ...params, lowerConfidentiality: ["k1", "k2", "k1"] }));
 
     let runs = 0;
     let finishRun: (v: any) => void = () => {};
