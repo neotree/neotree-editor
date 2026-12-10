@@ -84,6 +84,7 @@ import {
 import { loadRemoteDataKeys, loadRemoteScripts, loadRemoteScriptsWithItems, uploadRemoteFiles } from "./remote";
 import { uploadReferencedFileIfMissing } from "@/lib/files";
 import { actingUserHeaders } from "@/lib/acting-user";
+import { escapeLikePattern } from "@/lib/sql-like";
 import {
     assignMergedPositions,
     contentChanged,
@@ -3580,9 +3581,14 @@ async function getOptionsUsedOutsideScripts(
         if (typeof value === 'string') { try { value = JSON.parse(value); } catch { return []; } }
         return Array.isArray(value) ? value : [];
     };
-    const usesUnder = (screen: { keyId?: string | null; items?: any; fields?: any; }, parent: string, option: string) =>
-        ((screen.keyId || '') === parent && asArray(screen.items).some(i => i?.keyId === option)) ||
-        asArray(screen.fields).some(f => f?.keyId === parent && asArray(f?.items).some(i => i?.keyId === option));
+    // every (question key, option) pair a screen lists: its own items, and each field's items
+    const pairsUsedBy = (screen: { keyId?: string | null; items?: any; fields?: any; }, add: (parent: string, option: string) => void) => {
+        const own = `${screen.keyId || ''}`;
+        if (own) asArray(screen.items).forEach(i => { if (i?.keyId) add(own, i.keyId); });
+        asArray(screen.fields).forEach(f => {
+            if (f?.keyId) asArray(f?.items).forEach(i => { if (i?.keyId) add(f.keyId, i.keyId); });
+        });
+    };
 
     const byOption = new Map<string, Set<string>>();
     pairs.filter(p => p.parent && p.option).forEach(({ parent, option }) => {
@@ -3590,25 +3596,30 @@ async function getOptionsUsedOutsideScripts(
     });
 
     const notExcluded = (column: any) => excludeScriptIds.length ? sql`(${column} is null or ${column} not in (${sql.join(excludeScriptIds.map(id => sql`${id}`), sql`, `)}))` : sql`true`;
-    for (const [option, parents] of Array.from(byOption.entries())) {
-        // cheap text pre-filter, then the exact check per question
-        const pattern = `%${option.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    // Cheap text pre-filter for all the options at once, then the exact check per question. This used to
+    // scan the screens (published and drafts) once per option, one option after the other.
+    const OPTIONS_PER_QUERY = 1000;
+    const options = Array.from(byOption.keys());
+    for (let i = 0; i < options.length; i += OPTIONS_PER_QUERY) {
+        const chunk = options.slice(i, i + OPTIONS_PER_QUERY);
+        const patterns = sql`array[${sql.join(chunk.map(option => sql`${`%${escapeLikePattern(option)}%`}`), sql`, `)}]::text[]`;
         const [published, drafts] = await Promise.all([
             db.select({ keyId: screens.keyId, items: screens.items, fields: screens.fields }).from(screens).where(and(
                 isNull(screens.deletedAt),
                 notExcluded(screens.scriptId),
-                or(sql`${screens.fields}::text like ${pattern}`, sql`${screens.items}::text like ${pattern}`),
+                or(sql`${screens.fields}::text like any (${patterns})`, sql`${screens.items}::text like any (${patterns})`),
             )),
             db.select({ data: screensDrafts.data }).from(screensDrafts).where(and(
                 notExcluded(screensDrafts.scriptId),
                 notExcluded(screensDrafts.scriptDraftId),
-                sql`${screensDrafts.data}::text like ${pattern}`,
+                sql`${screensDrafts.data}::text like any (${patterns})`,
             )),
         ]);
+        // one walk over the screens found, looking each pair they list up (not every pair against every screen)
         const candidates = [...published, ...drafts.map(d => (d.data || {}) as any)];
-        parents.forEach(parent => {
-            if (candidates.some(screen => usesUnder(screen, parent, option))) used.add(pairKey(parent, option));
-        });
+        candidates.forEach(screen => pairsUsedBy(screen, (parent, option) => {
+            if (byOption.get(option)?.has(parent)) used.add(pairKey(parent, option));
+        }));
     }
     return used;
 }
@@ -3957,8 +3968,11 @@ async function copyScriptsInternal(params?: {
 
             if (fromRemoteSiteId) {
                 step = 'working out what changed';
-                scripts.data.forEach(({ dataKeys, drugsLibrary }) => {
-                    scrappedDataKeys = [...scrappedDataKeys, ...dataKeys];
+                // Every script carries the same list (the keys scraped from all the imported scripts together,
+                // see loadRemoteScriptsWithItems): concatenating them gave one copy per script, each one parsed
+                // again for every script.
+                scrappedDataKeys = scripts.data[0]?.dataKeys || [];
+                scripts.data.forEach(({ drugsLibrary }) => {
                     dffItemsToSave = [...dffItemsToSave, ...drugsLibrary];
                 });
 
@@ -3971,6 +3985,7 @@ async function copyScriptsInternal(params?: {
                 const mode = overwriteDataKeys ? 'three_way' as const : 'additive' as const;
 
                 let index = -1;
+                const savedUniqueKeys = new Set<string>();
                 const parseImportedStartedAt = Date.now();
                 for (const s of scripts.data) {
                     index++;
@@ -4026,7 +4041,9 @@ async function copyScriptsInternal(params?: {
                     );
 
                     dataKeys.filter(k => k.canSave).forEach(k => {
-                        if (!dataKeysToSave.some(saved => saved.uniqueKey === k.uniqueKey)) dataKeysToSave.push(k);
+                        if (savedUniqueKeys.has(k.uniqueKey)) return;
+                        savedUniqueKeys.add(k.uniqueKey);
+                        dataKeysToSave.push(k);
                     });
                 }
 
@@ -4035,9 +4052,13 @@ async function copyScriptsInternal(params?: {
 
 
             // The same drug can come with several scripts.
-            dffItemsToSave = dffItemsToSave
-                .filter(item => !!item?.key)
-                .filter((item, i, all) => all.findIndex(other => `${other.key}`.toLowerCase() === `${item.key}`.toLowerCase()) === i);
+            const seenDrugKeys = new Set<string>();
+            dffItemsToSave = dffItemsToSave.filter(item => {
+                const key = `${item?.key || ''}`.toLowerCase();
+                if (!item?.key || seenDrugKeys.has(key)) return false;
+                seenDrugKeys.add(key);
+                return true;
+            });
 
             const dataKeysPreview: ScriptImportPreview['dataKeys'] = {
                 created: dataKeysToSave.filter(k => k.isNew).length,
