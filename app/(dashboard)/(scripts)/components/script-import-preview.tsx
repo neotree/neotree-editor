@@ -1,6 +1,7 @@
 'use client';
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { ArrowRight, CheckCircle2, Info, Search } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -205,6 +206,34 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                                 {dataKeys.otherScripts.totalScripts > dataKeys.otherScripts.scripts.length && (
                                     <div>&hellip;and {dataKeys.otherScripts.totalScripts - dataKeys.otherScripts.scripts.length} more</div>
                                 )}
+                            </div>
+                        </details>
+                    </div>
+                </ErrorCard>
+            )}
+
+            {!!dataKeys.otherScripts?.publishBlockers?.length && (
+                <ErrorCard>
+                    <div className="p-2 text-sm">
+                        <div className="mb-1 font-medium">
+                            Publishing will be blocked until {dataKeys.otherScripts.publishBlockers.length === 1 ? 'this script is' : `these ${dataKeys.otherScripts.publishBlockers.length} scripts are`} fixed
+                        </div>
+                        <div className="mb-1">
+                            The import drafts {dataKeys.otherScripts.publishBlockers.length === 1 ? 'its' : 'their'} NUID Search fields, and some of them can&apos;t be linked to a library key automatically.
+                            {' '}You can still import; fix them on the NUID Search page before publishing.
+                        </div>
+                        <details>
+                            <summary className="cursor-pointer">Fields to fix</summary>
+                            <div className="mt-1 flex flex-col gap-y-1 text-xs">
+                                {dataKeys.otherScripts.publishBlockers.map(sc => (
+                                    <div key={sc.scriptId}>
+                                        <Link href={`/script/${sc.scriptId}?nuidSearchField=0`} target="_blank" className="font-medium underline-offset-2 hover:underline">{sc.title}</Link>
+                                        <ul className="list-disc pl-5 opacity-90">
+                                            {sc.errors.slice(0, 10).map((e, i) => <li key={`${sc.scriptId}-${i}`}>{e}</li>)}
+                                            {sc.errors.length > 10 && <li>&hellip;and {sc.errors.length - 10} more</li>}
+                                        </ul>
+                                    </div>
+                                ))}
                             </div>
                         </details>
                     </div>

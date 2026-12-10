@@ -1,6 +1,7 @@
 'use server';
 
 import { v4 } from "uuid";
+import type { ScriptField } from "@/types";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import db from "@/databases/pg/drizzle";
@@ -74,7 +75,7 @@ import {
     type FieldKeyCollisionSeverity,
 } from "@/lib/field-key-collisions";
 import { getConditionKeyRegistry } from "@/lib/server/condition-key-registry";
-import { getActiveNuidSearchFields, indexDataKeysById, resolveNuidLibraryKeys } from "@/lib/nuid-search";
+import { collectNuidSearchPublishErrors, getActiveNuidSearchFields, indexDataKeysById, resolveNuidLibraryKeys } from "@/lib/nuid-search";
 import { BROADCAST_ACTIONS_IN_PROGRESS, broadcastActionInProgress as _broadcastActionInProgress } from "@/lib/in-progress";
 import {
     assertContentEditable,
@@ -3752,6 +3753,14 @@ async function planDataKeyPropagation({
     if (!byScript.size) return undefined;
     const othersDrafts = othersDraftIds.size;
 
+    // A script whose settings change gets a draft, and a publish checks every NUID Search field of a
+    // drafted script. Say which of them would still stop a publish once the import is in (the update
+    // links what it safely can by name), so it is no surprise at publish time.
+    const publishBlockers = await previewNuidPublishBlockers({
+        scriptRecords: res.preview.scriptRecords.filter(e => e.scriptId && !excluded.has(e.scriptId)),
+        incomingKeys: next,
+    });
+
     const scripts = Array.from(byScript.entries()).map(([scriptId, e]) => ({
         scriptId, title: e.title, screens: e.screens.size, diagnoses: e.diagnoses.size, problems: e.problems.size, settings: e.settings,
     })).sort((a, b) =>
@@ -3763,7 +3772,56 @@ async function planDataKeyPropagation({
         diagnoses: scripts.reduce((sum, e) => sum + e.diagnoses, 0),
         problems: scripts.reduce((sum, e) => sum + e.problems, 0),
         othersDrafts,
+        ...(publishBlockers.length ? { publishBlockers } : {}),
     };
+}
+
+/**
+ * The NUID Search publish errors the scripts an import rewrites would have afterwards, checked as the
+ * publish checks them: only scripts with NUID Search on, against the library as the import leaves it.
+ * Never fails the preview: it only informs.
+ */
+async function previewNuidPublishBlockers({
+    scriptRecords,
+    incomingKeys,
+}: {
+    scriptRecords: { scriptId: string; scriptTitle?: string; nuidSearchFields: ScriptField[] }[];
+    incomingKeys: { uniqueKey?: string | null; uuid?: string | null }[];
+}): Promise<NonNullable<NonNullable<ScriptImportPreview['dataKeys']['otherScripts']>['publishBlockers']>> {
+    try {
+        if (!scriptRecords.length) return [];
+        const ids = scriptRecords.map(e => e.scriptId);
+        const [published, drafts, library] = await Promise.all([
+            db.select({ scriptId: scriptsTable.scriptId, title: scriptsTable.title, enabled: scriptsTable.nuidSearchEnabled })
+                .from(scriptsTable).where(and(inArray(scriptsTable.scriptId, ids), isNull(scriptsTable.deletedAt))),
+            db.select({ scriptId: scriptsDrafts.scriptId, scriptDraftId: scriptsDrafts.scriptDraftId, data: scriptsDrafts.data })
+                .from(scriptsDrafts).where(or(inArray(scriptsDrafts.scriptId, ids), inArray(scriptsDrafts.scriptDraftId, ids))),
+            _getDataKeys({ returnDraftsIfExist: true }),
+        ]);
+        if (library.errors?.length) throw new Error(library.errors.join(', '));
+        const enabled = new Map<string, { title?: string | null; enabled: boolean }>();
+        published.forEach(row => enabled.set(row.scriptId, { title: row.title, enabled: !!row.enabled }));
+        drafts.forEach(row => {
+            const id = `${row.scriptDraftId || row.scriptId || ''}`;
+            if (id) enabled.set(id, { title: row.data?.title, enabled: !!row.data?.nuidSearchEnabled });
+        });
+        const index = indexDataKeysById([...(library.data || []), ...incomingKeys] as any);
+        const getLibraryKey = (id: string) => index.get(id) as any;
+
+        return scriptRecords.flatMap(record => {
+            const script = enabled.get(record.scriptId);
+            if (!script?.enabled) return [];
+            const title = `${script.title || record.scriptTitle || record.scriptId}`;
+            const errors = collectNuidSearchPublishErrors(
+                [{ title, nuidSearchEnabled: true, nuidSearchFields: record.nuidSearchFields }],
+                { getLibraryKey },
+            ).map(line => line.startsWith(`${title}: `) ? line.slice(title.length + 2) : line);
+            return errors.length ? [{ scriptId: record.scriptId, title, errors }] : [];
+        });
+    } catch (e: any) {
+        logger.error('previewNuidPublishBlockers ERROR', e.message);
+        return [];
+    }
 }
 
 /**

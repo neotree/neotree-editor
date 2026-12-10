@@ -99,6 +99,11 @@ export type ScriptImportPreview = {
             problems: number;
             /** Of those, items another user has unpublished changes in (the update goes into their draft). */
             othersDrafts: number;
+            /**
+             * Scripts whose settings the import rewrites (so they get a draft) and whose NUID Search fields
+             * would still stop a publish afterwards: a field linked to no key of this library, for example.
+             */
+            publishBlockers?: { scriptId: string; title: string; errors: string[] }[];
         };
     };
     warnings: string[];
