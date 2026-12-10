@@ -437,7 +437,8 @@ export const getDataKeysDeleteImpact = async (params?: {
     dataKeysIds?: string[];
     uniqueKeys?: string[];
     // When set, reports unlink impact instead: only usages of the keys as
-    // owned options of this parent (screens/fields bound to the parent).
+    // owned options of this parent (screens/fields bound to the parent, and symptoms of
+    // diagnoses/problems keyed by it).
     scopeParentUniqueKey?: string;
 }): Promise<{
     success: boolean;
@@ -496,6 +497,8 @@ export const getDataKeysDeleteImpact = async (params?: {
                 data: buildDataKeyOptionUnlinkImpact({
                     dataKeys: dataKeysRes.data,
                     screens: screensRes.data,
+                    diagnoses: diagnosesRes.data,
+                    problems: problemsRes.data,
                     parentUniqueKey: scopeParentUniqueKey,
                     childUniqueKeys,
                 }),
