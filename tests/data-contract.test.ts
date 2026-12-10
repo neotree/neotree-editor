@@ -34,8 +34,11 @@ const screens = [
 
 const before = buildDataContract(screens);
 
+// The contract has no prototype, so compare a plain copy.
+const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+
 // Build: every data key with its type, options and collection rules; nothing for blank keys or orphans.
-assert.deepStrictEqual(before, {
+assert.deepStrictEqual(plain(before), {
     s1: {
         Weight: { type: "number", required: true, min: "0.3", max: "7" },
         Sex: { type: "dropdown", options: ["M", "F"], required: true },
@@ -121,11 +124,13 @@ console.log("data-contract tests passed");
 
 // Older rows store fields/items as JSON strings; both forms give the same contract.
 assert.deepStrictEqual(
-    buildDataContract([
-        { scriptId: "s2", type: "single_select", key: "Heart", items: JSON.stringify([{ id: "N" }, { id: "S" }]) },
-        { scriptId: "s2", type: "form", fields: JSON.stringify([{ key: "Age", type: "number" }]) },
-        { scriptId: "s2", type: "yesno", key: "Yes", fields: "[]", items: "not json" },
-    ]),
+    plain(
+        buildDataContract([
+            { scriptId: "s2", type: "single_select", key: "Heart", items: JSON.stringify([{ id: "N" }, { id: "S" }]) },
+            { scriptId: "s2", type: "form", fields: JSON.stringify([{ key: "Age", type: "number" }]) },
+            { scriptId: "s2", type: "yesno", key: "Yes", fields: "[]", items: "not json" },
+        ]),
+    ),
     {
         s2: {
             Heart: { type: "single_select", options: ["N", "S"] },
@@ -149,3 +154,22 @@ assert.deepStrictEqual(
     [{ scriptId: "s3", key: "ID", kind: "rule_changed", detail: "max 10 → 8" }],
 );
 console.log("data-contract text-length tests passed");
+
+// Keys come from user-edited screens: "__proto__" or "constructor" must stay plain entries, not touch Object.prototype.
+const unsafe = buildDataContract([
+    {
+        scriptId: "__proto__",
+        type: "form",
+        fields: [
+            { key: "__proto__", type: "text" },
+            { key: "constructor", type: "text" },
+        ],
+    },
+]);
+assert.strictEqual(({} as Record<string, unknown>).type, undefined);
+assert.deepStrictEqual(plain(unsafe["__proto__"]["__proto__"]), { type: "text", required: true });
+assert.deepStrictEqual(Object.keys(unsafe["__proto__"]), ["__proto__", "constructor"]);
+assert.deepStrictEqual(diffDataContracts(unsafe, buildDataContract([])).breaking, [
+    { scriptId: "__proto__", kind: "script_removed" },
+]);
+console.log("data-contract prototype-safety tests passed");

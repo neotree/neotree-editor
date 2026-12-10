@@ -91,11 +91,12 @@ function fieldOptions(field: ContractField) {
 }
 
 export function buildDataContract(screens: ContractScreen[]): DataContract {
-    const contract: DataContract = {};
+    // No prototype: keys come from user-edited screens, so a key like "__proto__" must stay a plain entry.
+    const contract: DataContract = Object.create(null);
 
     for (const screen of screens) {
         if (!screen.scriptId) continue;
-        const keys = (contract[screen.scriptId] ||= {});
+        const keys = (contract[screen.scriptId] ||= Object.create(null));
 
         // Select / checklist screens store one value per item: item.key, else item.id.
         if (clean(screen.key)) {
