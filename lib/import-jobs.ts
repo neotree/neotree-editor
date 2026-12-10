@@ -125,6 +125,8 @@ export function buildImportContentKey(params: {
     dryRun?: boolean;
     confirmSourceMismatch?: boolean;
     keepTargetOnly?: boolean;
+    /** Keys chosen to lower to the source's confidentiality. */
+    lowerConfidentiality?: string[];
 }): string {
     const scriptsIds = Array.from(new Set((params.scriptsIds || []).filter((id): id is string => !!id))).sort();
     // Everything that changes what the import does is part of the key. Without the options, an import
@@ -142,6 +144,7 @@ export function buildImportContentKey(params: {
         flag(params.dryRun),
         flag(params.confirmSourceMismatch),
         flag(params.keepTargetOnly),
+        Array.from(new Set((params.lowerConfidentiality || []).filter(Boolean))).sort().join(","),
         params.requestKey || '',
     ].join("::");
 }

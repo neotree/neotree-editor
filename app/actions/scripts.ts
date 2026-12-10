@@ -3595,6 +3595,47 @@ function toDataKeySavePayload(key: Awaited<ReturnType<typeof parseImportedDataKe
 }
 
 /**
+ * The scripts on this editor that use each of these keys (in their screens, fields, items, diagnoses or
+ * problems; drafts count as the current version). For the import preview's confidentiality choices: lowering
+ * a key's confidentiality changes it everywhere it is used, not only in the imported script.
+ */
+async function scriptsUsingDataKeys(uniqueKeys: string[]): Promise<Map<string, { scriptId: string; title: string }[]>> {
+    const result = new Map<string, { scriptId: string; title: string }[]>();
+    const keys = Array.from(new Set(uniqueKeys.filter(Boolean)));
+    if (!keys.length) return result;
+    try {
+        const list = (values: string[]) => sql`array[${sql.join(values.map(v => sql`${v}`), sql`, `)}]::text[]`;
+        const rows = await db.execute(sql`
+            with k(uk, pattern) as (select * from unnest(${list(keys)}, ${list(keys.map(k => `%${escapeLikePattern(k.toLowerCase())}%`))})),
+            e(sid, t) as (
+                select s.script_id::text, lower(row_to_json(s)::text) from nt_screens s
+                    where s.deleted_at is null and not exists (select 1 from nt_screens_drafts d where d.screen_id = s.screen_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_screens_drafts d
+                union all select s.script_id::text, lower(row_to_json(s)::text) from nt_diagnoses s
+                    where s.deleted_at is null and not exists (select 1 from nt_diagnoses_drafts d where d.diagnosis_id = s.diagnosis_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_diagnoses_drafts d
+                union all select s.script_id::text, lower(row_to_json(s)::text) from nt_problems s
+                    where s.deleted_at is null and not exists (select 1 from nt_problems_drafts d where d.problem_id = s.problem_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_problems_drafts d
+            ),
+            used as (select distinct k.uk, e.sid from k join e on e.t like k.pattern)
+            select used.uk, used.sid,
+                coalesce(sd.data->>'title', sc.title, used.sid) as title
+            from used
+            left join nt_scripts sc on sc.script_id::text = used.sid
+            left join nt_scripts_drafts sd on sd.script_id::text = used.sid or sd.script_draft_id::text = used.sid
+            where sc.deleted_at is null
+            order by 3
+        `) as unknown as { uk: string; sid: string; title: string }[];
+        rows.forEach(r => result.set(r.uk, [...(result.get(r.uk) || []), { scriptId: r.sid, title: r.title }]));
+    } catch (e: any) {
+        // only informs the choice: the preview goes on without it
+        logger.error('scriptsUsingDataKeys ERROR', e.message);
+    }
+    return result;
+}
+
+/**
  * Export = the target editor imports from this one. The target runs its normal import (merge, preview,
  * drafts owned by the person exporting), instead of this editor pushing whole scripts into it.
  */
@@ -3738,6 +3779,11 @@ async function copyScriptsInternal(params?: {
      * diagnoses and problems that only exist here. Defaults to true.
      */
     keepTargetOnly?: boolean;
+    /**
+     * Data keys (this editor's uniqueKeys) to lower to the source's confidentiality. An import never lowers
+     * confidentiality otherwise; the preview lists the keys concerned (dataKeys.confidentiality).
+     */
+    lowerConfidentiality?: string[];
 }): Promise<Awaited<ReturnType<typeof saveScriptsWithItems>> & {
     warnings?: string[];
     preview?: ScriptImportPreview[];
@@ -3769,6 +3815,7 @@ async function copyScriptsInternal(params?: {
         dryRun,
         confirmSourceMismatch,
         keepTargetOnly = true,
+        lowerConfidentiality = [],
     } = { ...params };
 
     const broadcastActionInProgress = (action: string, loading: boolean) => {
@@ -3836,6 +3883,8 @@ async function copyScriptsInternal(params?: {
 
         let scripts: GetScriptsWithItemsResponse = { data: [], };
         let dataKeysToSave: Awaited<ReturnType<typeof parseImportedDataKeys>>['dataKeys'] = [];
+        // Keys the source has less confidential than this editor (the person importing decides), by uniqueKey.
+        const confidentialityChoices = new Map<string, NonNullable<ScriptImportPreview['dataKeys']['confidentiality']>[0]>();
         let dffItemsToSave: Awaited<ReturnType<typeof getScriptsWithItems>>['data'][0]['drugsLibrary'] = [];
         const dataKeySnapshots: Record<string, ScriptImportSnapshot['dataKeys']> = {};
 
@@ -3955,6 +4004,7 @@ async function copyScriptsInternal(params?: {
                 let index = -1;
                 const savedUniqueKeys = new Set<string>();
                 const parseImportedStartedAt = Date.now();
+                confidentialityChoices.clear();
                 for (const s of scripts.data) {
                     index++;
                     throwIfImportCancelled();
@@ -3974,6 +4024,7 @@ async function copyScriptsInternal(params?: {
                         mode,
                         baseDataKeys: mergeBase?.base?.dataKeys || null,
                         takenUniqueKeys,
+                        lowerConfidentiality: Array.isArray(lowerConfidentiality) ? lowerConfidentiality.map(k => `${k}`) : [],
                     };
                     let parsed = await parseImportedDataKeys(parseArgs);
 
@@ -4009,6 +4060,16 @@ async function copyScriptsInternal(params?: {
                         dataKeys.filter(k => k.isReferenced).map(k => [k.uniqueKey, k.sourceSnapshot]),
                     );
 
+                    dataKeys.filter(k => k.isReferenced && k.confidentiality).forEach(k => {
+                        if (confidentialityChoices.has(k.uniqueKey)) return;
+                        confidentialityChoices.set(k.uniqueKey, {
+                            uniqueKey: k.uniqueKey,
+                            label: k.label || k.name,
+                            name: k.name,
+                            ...k.confidentiality!,
+                        });
+                    });
+
                     dataKeys.filter(k => k.canSave).forEach(k => {
                         if (savedUniqueKeys.has(k.uniqueKey)) return;
                         savedUniqueKeys.add(k.uniqueKey);
@@ -4041,7 +4102,12 @@ async function copyScriptsInternal(params?: {
                     removed: k.removedOptions.length,
                     changed: k.changedProps,
                 })),
+                ...(confidentialityChoices.size ? { confidentiality: Array.from(confidentialityChoices.values()) } : {}),
             };
+            if (dryRun && dataKeysPreview.confidentiality?.length) {
+                const usedIn = await scriptsUsingDataKeys(dataKeysPreview.confidentiality.map(c => c.uniqueKey));
+                dataKeysPreview.confidentiality.forEach(c => { c.usedIn = usedIn.get(c.uniqueKey) || []; });
+            }
 
             // Drugs and data keys are saved in the same transaction as the scripts: if any part fails,
             // nothing is saved (screens referencing options their data key doesn't have, or the reverse).

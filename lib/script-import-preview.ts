@@ -28,6 +28,23 @@ export type ScriptImportChange = {
     props?: string[];
 };
 
+export type ConfidentialityLevel = 'confidential' | 'label_only' | 'none';
+
+export type ScriptImportConfidentiality = {
+    /** This editor's uniqueKey: what lowerConfidentiality takes. */
+    uniqueKey: string;
+    label: string;
+    name: string;
+    here: ConfidentialityLevel;
+    source: ConfidentialityLevel;
+    /** This preview lowers it (it was chosen). */
+    lowered: boolean;
+    /** The source already had this level at the last import, and this editor kept its own then. */
+    keptBefore: boolean;
+    /** Scripts here that use the key (preview only). */
+    usedIn?: { scriptId: string; title: string }[];
+};
+
 export type ScriptImportPreview = {
     mode: 'merge' | 'new_copy';
     sourceScript: { scriptId: string; title: string };
@@ -64,6 +81,11 @@ export type ScriptImportPreview = {
         optionsRemoved: number;
         /** Per key: new, options added/removed, and properties (label, type...) that change. */
         details: { label: string; isNew: boolean; added: number; removed: number; changed?: string[] }[];
+        /**
+         * Keys the source has less confidential than this editor (three-way imports). Each stays as it is here
+         * unless the person importing chose to lower it (copyScripts' lowerConfidentiality).
+         */
+        confidentiality?: ScriptImportConfidentiality[];
     };
     warnings: string[];
     /** The import needs an explicit confirmation before it can run. */

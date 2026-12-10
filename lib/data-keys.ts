@@ -308,6 +308,22 @@ export type ImportedDataKeyBase = {
     confidentialLabelOnly?: boolean;
 };
 
+export type ConfidentialityLevel = 'confidential' | 'label_only' | 'none';
+
+/** A key the source has less confidential than this editor (three-way imports): kept unless chosen. */
+export type ImportedDataKeyConfidentiality = {
+    here: ConfidentialityLevel;
+    source: ConfidentialityLevel;
+    /** Lowered to the source's level, because the person importing chose to. */
+    lowered: boolean;
+    /** The source already had this level at the last import, and this editor kept its own. */
+    keptBefore: boolean;
+};
+
+const confidentialityRank = (k?: { confidential?: boolean | null; confidentialLabelOnly?: boolean | null } | null) =>
+    (k?.confidential ? 2 : k?.confidentialLabelOnly ? 1 : 0);
+const CONFIDENTIALITY_LEVELS: ConfidentialityLevel[] = ['none', 'label_only', 'confidential'];
+
 const DATA_KEY_IMPORT_MERGED_PROPS = ['name', 'label', 'dataType', 'refId', 'confidential', 'confidentialLabelOnly', 'metadata'] as const;
 
 /** Properties that hold another data key's uniqueKey inside a screen, field or item. */
@@ -343,6 +359,7 @@ export async function parseImportedDataKeys({
     baseDataKeys = null,
     takenUniqueKeys = new Set<string>(),
     isOptionUsedOutsideImport,
+    lowerConfidentiality = [],
 }: {
     localDataKeys: Awaited<ReturnType<typeof _getDataKeys>>['data'];
     importedDataKeys: DataKey[];
@@ -359,7 +376,13 @@ export async function parseImportedDataKeys({
     takenUniqueKeys?: Set<string>;
     /** True when screens outside the imported scripts still use this option under this parent key. */
     isOptionUsedOutsideImport?: (parentUniqueKey: string, optionUniqueKey: string) => boolean;
+    /**
+     * This editor's uniqueKeys of keys to lower to the source's confidentiality (three-way mode). An import
+     * never lowers confidentiality on its own: only for the keys the person importing chose.
+     */
+    lowerConfidentiality?: string[];
 }) {
+    const lowerConfidentialityKeys = new Set(lowerConfidentiality);
     const warnings: string[] = [];
 
     const localByUniqueKey = new Map(localDataKeys.map(k => [k.uniqueKey, k]));
@@ -461,6 +484,7 @@ export async function parseImportedDataKeys({
         let addedOptions: string[] = [];
         let removedOptions: string[] = [];
         let keptRemovals: string[] = [];
+        let confidentiality: ImportedDataKeyConfidentiality | undefined;
         let next: Record<string, any>;
 
         if (!local) {
@@ -497,16 +521,24 @@ export async function parseImportedDataKeys({
                 });
             }
             if (mode === 'three_way') {
-                // An import can make a key more confidential, never less: lowering it would expose data
-                // (and publishing refuses an unconfirmed downgrade anyway).
-                const rank = (k: any) => (k?.confidential ? 2 : k?.confidentialLabelOnly ? 1 : 0);
-                const sourceRank = rank(k);
-                const localRank = rank(local);
-                const finalRank = Math.max(sourceRank, localRank);
+                // An import can make a key more confidential. It makes one less confidential only when the
+                // person importing chose that key (it exposes data; publishing asks again before it goes live).
+                const sourceRank = confidentialityRank(k);
+                const localRank = confidentialityRank(local);
+                const lowered = sourceRank < localRank && lowerConfidentialityKeys.has(uniqueKey);
+                const finalRank = lowered ? sourceRank : Math.max(sourceRank, localRank);
                 next.confidential = finalRank === 2;
                 next.confidentialLabelOnly = finalRank === 1;
                 if (sourceRank < localRank) {
-                    warnings.push(`Data key "${local.label || local.name}": kept it ${localRank === 2 ? 'confidential' : 'confidential (label only)'} here; the source has it less confidential.`);
+                    // undefined in snapshots older than confidentiality in them: then it was never decided
+                    const baseRank = base && (base.confidential !== undefined || base.confidentialLabelOnly !== undefined)
+                        ? confidentialityRank(base) : null;
+                    confidentiality = {
+                        here: CONFIDENTIALITY_LEVELS[localRank],
+                        source: CONFIDENTIALITY_LEVELS[sourceRank],
+                        lowered,
+                        keptBefore: baseRank === sourceRank,
+                    };
                 }
             }
             if (keptRemovals.length) {
@@ -533,6 +565,7 @@ export async function parseImportedDataKeys({
             removedOptions,
             changedProps: changedProps as string[],
             isNew: !local,
+            confidentiality,
             isDifferentFromLocal,
             isReferenced: referenced.has(k.uniqueKey),
             canSave: false,
