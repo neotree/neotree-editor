@@ -1,4 +1,5 @@
 import queryString from "query-string";
+import { validate as isUuid } from "uuid";
 
 import logger from "@/lib/logger";
 import { getSiteAxiosClient } from "@/lib/axios";
@@ -13,6 +14,13 @@ export type CopyFileFromSiteResult = {
     };
     errors?: string[];
 };
+
+/** A site address without its trailing slashes (a loop, not a regex: no backtracking on a long run of '/'). */
+export function withoutTrailingSlashes(url: string) {
+    let end = url.length;
+    while (end > 0 && url[end - 1] === '/') end--;
+    return url.slice(0, end);
+}
 
 /** The address a file has on this editor. */
 export function localFileURL(fileId: string, metadata?: unknown) {
@@ -33,6 +41,9 @@ export async function copyFileFromSite({ fileId, siteURL }: { fileId: string; si
     try {
         if (!fileId) throw new Error('Missing fileId');
         if (!siteURL) throw new Error('Missing siteURL');
+        // A file id is a uuid. Checked before it goes into the path of a request that carries the site's API
+        // key: anything else ('../', '?', '#') could reach another endpoint of that editor.
+        if (!isUuid(fileId)) throw new Error(`Invalid fileId (${fileId})`);
 
         const fileExists = await _getFileByFileId(fileId);
         if (fileExists.errors) throw new Error(fileExists.errors.join(', '));
@@ -41,14 +52,15 @@ export async function copyFileFromSite({ fileId, siteURL }: { fileId: string; si
         }
 
         // A file address has no trailing slash; a site may have been saved with one.
-        const link = siteURL.replace(/\/+$/, '');
+        const link = withoutTrailingSlashes(siteURL);
         const sites = await _getSites({ links: [link, `${link}/`], });
         if (sites.errors) throw new Error(sites.errors.join(', '));
         const [site] = sites.data;
         if (!site) throw new Error(`Site (${siteURL}) was not found!`);
 
+        // Only ever one of this editor's registered sites, at the address stored for it (not the one asked for).
         const axios = await getSiteAxiosClient({ baseURL: site.link, apiKey: site.apiKey, });
-        const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${fileId}/download`);
+        const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${encodeURIComponent(fileId)}/download`);
         const downloadedFile = downloadedFileRes.data;
 
         if (downloadedFile.errors) throw new Error(downloadedFile.errors.join(', '));

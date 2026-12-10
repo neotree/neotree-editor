@@ -1,10 +1,6 @@
-
-import { getSiteAxiosClient } from '@/lib/axios';
-import type { UploadFileFromSiteResponse } from "@/app/actions/files";
 import { FileReference } from "@/types";
 import { isValidUrl, getUploadUrl } from "@/lib/urls";
-import { _getSites } from "@/databases/queries/sites";
-import { copyFileFromSite } from "@/lib/server/file-from-site";
+import { copyFileFromSite, withoutTrailingSlashes } from "@/lib/server/file-from-site";
 import type { DiagnosisType, ProblemType, ScreenType, ScriptType, } from "@/databases/queries/scripts";
 
 export function parseFileReferences({
@@ -136,31 +132,18 @@ export function parseFileReferences({
     };
 }
 
-export async function uploadReferencedFileIfMissing(file: FileReference, siteUrl?: string) {
-    const ownSiteUrl = `${process.env.NEXT_PUBLIC_APP_URL || ''}`.replace(/\/+$/, '');
+export async function uploadReferencedFileIfMissing(file: FileReference) {
+    const ownSiteUrl = withoutTrailingSlashes(`${process.env.NEXT_PUBLIC_APP_URL || ''}`);
     const fileSiteURL = file.data.split('/').filter((_, i) => i < 3).join('/');
 
     let _errors: string[] = [];
     let uploaded = false;
 
     if ((fileSiteURL !== ownSiteUrl) && isValidUrl(fileSiteURL) && file.fileId) {
-        let res: UploadFileFromSiteResponse;
-        if (siteUrl) {
-            // Copy into another editor (siteUrl): ask that editor, with its API key.
-            const { data, errors, } = await _getSites({ links: [siteUrl], });
-            if (errors?.length) throw new Error(errors.join(', '));
-            if (!data[0]) throw new Error(`Failed to download images. Site (${siteUrl}) not found.`);
-            const axiosClient = await getSiteAxiosClient({ baseURL: siteUrl, apiKey: data[0].apiKey, });
-            res = (await axiosClient.post<UploadFileFromSiteResponse>('/api/files/upload/from-site', {
-                siteURL: fileSiteURL,
-                fileId: file.fileId,
-            })).data;
-        } else {
-            // Copy into this editor: done here. This used to be an unauthenticated HTTP call to this editor's own
-            // public address (one round trip through the proxy per image, and broken whenever that address
-            // was not reachable from the server itself).
-            res = await copyFileFromSite({ siteURL: fileSiteURL, fileId: file.fileId, });
-        }
+        // Copied into this editor, here. This used to be an unauthenticated HTTP call to this editor's own public
+        // address (one round trip through the proxy per image, and broken whenever that address was not reachable
+        // from the server itself). Only from one of this editor's registered sites (see copyFileFromSite).
+        const res = await copyFileFromSite({ siteURL: fileSiteURL, fileId: file.fileId, });
 
         if (res.errors?.length) _errors = res.errors;
 
