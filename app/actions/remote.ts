@@ -4,6 +4,7 @@ import { broadcastActionInProgress as _broadcastActionInProgress, BROADCAST_ACTI
 import { getSiteAxiosClient }from '@/lib/server/axios';
 import logger from '@/lib/logger';
 import { describeError } from '@/lib/server/db-errors';
+import { throwIfImportCancelled } from '@/lib/server/import-cancellation';
 import {
     type GetDataKeysParams,
     type GetDataKeysResults,
@@ -410,29 +411,30 @@ export const loadRemoteScriptsWithItems = async ({
 
         const scriptsIds = scripts.data.map(s => s.scriptId);
 
-        const screens = await loadRemoteScreens({
-            scriptsIds,
-            remoteSiteId,
-            requestKey,
-            axiosClient,
-            logTime: false,
-        });
-
-        const diagnoses = await loadRemoteDiagnoses({
-            scriptsIds,
-            remoteSiteId,
-            requestKey,
-            axiosClient,
-            logTime: false,
-        });
-
-        const problems = await loadRemoteProblems({
-            scriptsIds,
-            remoteSiteId,
-            requestKey,
-            axiosClient,
-            logTime: false,
-        });
+        // Independent requests: over a slow link to the other editor, one after the other added up.
+        const [screens, diagnoses, problems] = await Promise.all([
+            loadRemoteScreens({
+                scriptsIds,
+                remoteSiteId,
+                requestKey,
+                axiosClient,
+                logTime: false,
+            }),
+            loadRemoteDiagnoses({
+                scriptsIds,
+                remoteSiteId,
+                requestKey,
+                axiosClient,
+                logTime: false,
+            }),
+            loadRemoteProblems({
+                scriptsIds,
+                remoteSiteId,
+                requestKey,
+                axiosClient,
+                logTime: false,
+            }),
+        ]);
 
         const getDrugKeys = (scriptScreens: typeof screens.data) => Array.from(new Set(scriptScreens
             .filter(s => ['drugs', 'fluids', 'feeds'].includes(s.type))
@@ -582,6 +584,8 @@ export const uploadRemoteFiles = async ({
         // Each file is a distinct, already-deduplicated fileId, so these are
         // independent network round trips — safe to run concurrently.
         await runWithConcurrency(filesParam, UPLOAD_FILES_CONCURRENCY, async (f) => {
+            // an import stopped by its watchdog copies no more files
+            throwIfImportCancelled();
             const res = await uploadReferencedFileIfMissing(f);
             if (res.errors?.length) errors = [...errors, ...res.errors];
             if (res.file) {
@@ -600,7 +604,7 @@ export const uploadRemoteFiles = async ({
 
         if (throwError && errors?.length) throw new Error(errors .join(', '));
 
-        return { data, time, };
+        return { data, time, ...(errors.length ? { errors } : {}), };
     } catch(e: any) {
         if (throwError) throw e;
         return { data: {}, errors: [describeError(e, 'the source editor')], time, };

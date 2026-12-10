@@ -1,6 +1,7 @@
 'use server';
 
 import { v4 } from "uuid";
+import type { ScriptField } from "@/types";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import db from "@/databases/pg/drizzle";
@@ -27,6 +28,9 @@ import * as mutations from "@/databases/mutations/scripts";
 import * as queries from "@/databases/queries/scripts";
 import { _saveDrugsLibraryItemsUpdateIfExists, _saveDrugsLibraryItemsIfKeysNotExist } from "@/databases/mutations/drugs-library";
 import { _saveDataKeys } from "@/databases/mutations/data-keys";
+import { _updateDataKeysRefs } from "@/databases/mutations/data-keys/_update_data_keys_refs";
+import { normalizeIncomingDataKeyPatch } from "@/lib/data-key-save";
+import { syncScriptConditionReferences } from "@/lib/data-key-condition-sync";
 import { _getSiteApiKey, } from '@/databases/queries/sites';
 import logger from "@/lib/logger";
 import {
@@ -71,7 +75,7 @@ import {
     type FieldKeyCollisionSeverity,
 } from "@/lib/field-key-collisions";
 import { getConditionKeyRegistry } from "@/lib/server/condition-key-registry";
-import { getActiveNuidSearchFields, indexDataKeysById, resolveNuidLibraryKeys } from "@/lib/nuid-search";
+import { collectNuidSearchPublishErrors, getActiveNuidSearchFields, indexDataKeysById, resolveNuidLibraryKeys } from "@/lib/nuid-search";
 import { BROADCAST_ACTIONS_IN_PROGRESS, broadcastActionInProgress as _broadcastActionInProgress } from "@/lib/in-progress";
 import {
     assertContentEditable,
@@ -84,6 +88,8 @@ import {
 import { loadRemoteDataKeys, loadRemoteScripts, loadRemoteScriptsWithItems, uploadRemoteFiles } from "./remote";
 import { uploadReferencedFileIfMissing } from "@/lib/files";
 import { actingUserHeaders } from "@/lib/acting-user";
+import { escapeLikePattern } from "@/lib/sql-like";
+import { currentImportSignal, throwIfImportCancelled, withImportCancellation } from "@/lib/server/import-cancellation";
 import {
     assignMergedPositions,
     contentChanged,
@@ -2346,6 +2352,24 @@ export async function getScriptsWithConditionErrors(opts?: { scriptIds?: string[
     }
 }
 
+/**
+ * A file an entity being saved refers to: the copy this import already made (uploadRemoteFiles), or, outside
+ * a transaction, a copy made now. Inside a transaction there is no network call: it held the transaction and
+ * this editor's write lock open for as long as the other editor took to answer, per image (up to
+ * REMOTE_EDITOR_TIMEOUT_MS each), and it only retried files the import had already failed to copy.
+ */
+async function resolveReferencedFile(
+    file: any,
+    uploadedFiles: Awaited<ReturnType<typeof uploadRemoteFiles>>['data'],
+    inTransaction: boolean,
+) {
+    if (!file) return file;
+    const uploaded = uploadedFiles[file.fileId || file.data];
+    if (uploaded) return uploaded;
+    if (inTransaction) return file;
+    return (await uploadReferencedFileIfMissing(file)).file;
+}
+
 async function saveScriptScreens({
     screens,
     scriptId,
@@ -2412,37 +2436,8 @@ async function saveScriptScreens({
             if (preserveScreensIds && _ignoreScreenId) screenId = _ignoreScreenId;
 
             try {
-                if (s.image1) {
-                    if (uploadedFiles[s.image1.fileId || s.image1.data]) {
-                        s.image1 = uploadedFiles[s.image1.fileId || s.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image1);
-                        s.image1 = res.file;
-                    }
-                }
-                if (s.image2) {
-                    if (uploadedFiles[s.image2.fileId || s.image2.data]) {
-                        s.image2 = uploadedFiles[s.image2.fileId || s.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image2);
-                        s.image2 = res.file;
-                    }
-                }
-                if (s.image3) {
-                    if (uploadedFiles[s.image3.fileId || s.image3.data]) {
-                        s.image3 = uploadedFiles[s.image3.fileId || s.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.image3);
-                        s.image3 = res.file;
-                    }
-                }
-                if (s.contentTextImage) {
-                    if (uploadedFiles[s.contentTextImage.fileId || s.contentTextImage.data]) {
-                        s.contentTextImage = uploadedFiles[s.contentTextImage.fileId || s.contentTextImage.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(s.contentTextImage);
-                        s.contentTextImage = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3', 'contentTextImage'] as const) {
+                    if (s[prop]) s[prop] = await resolveReferencedFile(s[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -2545,29 +2540,8 @@ async function saveScriptDiagnoses({
             if (preserveDiagnosesIds && _ignoreDiagnosisId) diagnosisId = _ignoreDiagnosisId;
 
             try {
-                if (d.image1) {
-                    if (uploadedFiles[d.image1.fileId || d.image1.data]) {
-                        d.image1 = uploadedFiles[d.image1.fileId || d.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image1);
-                        d.image1 = res.file;
-                    }
-                }
-                if (d.image2) {
-                    if (uploadedFiles[d.image2.fileId || d.image2.data]) {
-                        d.image2 = uploadedFiles[d.image2.fileId || d.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image2);
-                        d.image2 = res.file;
-                    }
-                }
-                if (d.image3) {
-                    if (uploadedFiles[d.image3.fileId || d.image3.data]) {
-                        d.image3 = uploadedFiles[d.image3.fileId || d.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image3);
-                        d.image3 = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3'] as const) {
+                    if (d[prop]) d[prop] = await resolveReferencedFile(d[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -2667,29 +2641,8 @@ async function saveScriptProblems({
             if (preserveProblemsIds && _ignoreProblemId) problemId = _ignoreProblemId;
 
             try {
-                if (d.image1) {
-                    if (uploadedFiles[d.image1.fileId || d.image1.data]) {
-                        d.image1 = uploadedFiles[d.image1.fileId || d.image1.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image1);
-                        d.image1 = res.file;
-                    }
-                }
-                if (d.image2) {
-                    if (uploadedFiles[d.image2.fileId || d.image2.data]) {
-                        d.image2 = uploadedFiles[d.image2.fileId || d.image2.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image2);
-                        d.image2 = res.file;
-                    }
-                }
-                if (d.image3) {
-                    if (uploadedFiles[d.image3.fileId || d.image3.data]) {
-                        d.image3 = uploadedFiles[d.image3.fileId || d.image3.data];
-                    } else {
-                        const res = await uploadReferencedFileIfMissing(d.image3);
-                        d.image3 = res.file;
-                    }
+                for (const prop of ['image1', 'image2', 'image3'] as const) {
+                    if (d[prop]) d[prop] = await resolveReferencedFile(d[prop], uploadedFiles, !!client);
                 }
             } catch (e: any) {
                 logger.error('process image', e.message);
@@ -2804,6 +2757,7 @@ export async function saveScriptsWithItems({ data, uploadedFiles, client, }: {
         }
 
         for (const { overWriteScriptWithId, draftOrigin, keepSourceIds, ...script } of data) {
+            throwIfImportCancelled();
             const overWriteScript = !overWriteScriptWithId ? { data: null, } : await getScript({
                 scriptId: overWriteScriptWithId,
                 returnDraftIfExists: true,
@@ -2991,7 +2945,9 @@ export async function saveScriptsWithItems({ data, uploadedFiles, client, }: {
 
         if (errors.length) return { success: false, errors, info, savedScriptIds, importIdMaps, };
 
-        void recomputeScriptsConditionErrors(savedScriptIds);
+        // Inside a caller's transaction (an import) nothing is committed yet: a recompute now would read the
+        // old state from another connection and store a wrong report. The caller recomputes once it commits.
+        if (!client) void recomputeScriptsConditionErrors(savedScriptIds);
         return { success: true, info, savedScriptIds, importIdMaps, };
     } catch (e: any) {
         logger.error('saveScriptsWithItems ERROR', e.message, e?.cause?.message || '');
@@ -3467,88 +3423,91 @@ async function applyMergeImport({
     const draftOrigin = 'import' as const;
     const oldScriptId = plan.target.script.oldScriptId ?? null;
     return await db.transaction(async (tx) => {
-        await lockContentWritesInTransaction(tx);
-        if (plan.script) {
-            const res = await saveScripts({ data: [plan.script as any], draftOrigin, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
+        // listening first: a stop also cancels the wait for the database lock
+        return withImportCancellation(tx, async () => {
+            await lockContentWritesInTransaction(tx);
+            if (plan.script) {
+                const res = await saveScripts({ data: [plan.script as any], draftOrigin, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
 
-        if (plan.screens.remove.length) {
-            // The source removed these; its own references to them went with it, so the editor's
-            // outcome-reference guard (which reads the published state) does not apply here.
-            const res = await mutations._deleteScreens({ screensIds: plan.screens.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.screens.toSave.length) {
-            const res = await saveScriptScreens({
-                screens: plan.screens.toSave,
-                scriptId: targetScriptId,
-                preserveScreensIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
+            if (plan.screens.remove.length) {
+                // The source removed these; its own references to them went with it, so the editor's
+                // outcome-reference guard (which reads the published state) does not apply here.
+                const res = await mutations._deleteScreens({ screensIds: plan.screens.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.screens.toSave.length) {
+                const res = await saveScriptScreens({
+                    screens: plan.screens.toSave,
+                    scriptId: targetScriptId,
+                    preserveScreensIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (plan.diagnoses.remove.length) {
+                const res = await mutations._deleteDiagnoses({ diagnosesIds: plan.diagnoses.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.diagnoses.toSave.length) {
+                const res = await saveScriptDiagnoses({
+                    diagnoses: plan.diagnoses.toSave,
+                    scriptId: targetScriptId,
+                    preserveDiagnosesIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (plan.problems.remove.length) {
+                const res = await mutations._deleteProblems({ problemsIds: plan.problems.remove, draftOrigin, userId: userId || undefined, client: tx });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+            if (plan.problems.toSave.length) {
+                const res = await saveScriptProblems({
+                    problems: plan.problems.toSave,
+                    scriptId: targetScriptId,
+                    preserveProblemsIds: true,
+                    preservePositions: true,
+                    draftOrigin,
+                    uploadedFiles,
+                    oldScriptId,
+                    client: tx,
+                });
+                if (res.errors?.length) throw new Error(res.errors.join(', '));
+            }
+
+            if (saveLibraries) await saveLibraries(tx);
+
+            const hasDrafts = (await _getScriptsWithDrafts([targetScriptId], tx)).has(targetScriptId);
+            await _recordScriptImport({
+                targetScriptId,
+                sourceSiteId,
+                sourceSiteLink,
+                snapshot,
+                sourceFingerprint,
+                userId,
+                hasDrafts,
                 client: tx,
             });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
 
-        if (plan.diagnoses.remove.length) {
-            const res = await mutations._deleteDiagnoses({ diagnosesIds: plan.diagnoses.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.diagnoses.toSave.length) {
-            const res = await saveScriptDiagnoses({
-                diagnoses: plan.diagnoses.toSave,
-                scriptId: targetScriptId,
-                preserveDiagnosesIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
-                client: tx,
-            });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-
-        if (plan.problems.remove.length) {
-            const res = await mutations._deleteProblems({ problemsIds: plan.problems.remove, draftOrigin, userId: userId || undefined, client: tx });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-        if (plan.problems.toSave.length) {
-            const res = await saveScriptProblems({
-                problems: plan.problems.toSave,
-                scriptId: targetScriptId,
-                preserveProblemsIds: true,
-                preservePositions: true,
-                draftOrigin,
-                uploadedFiles,
-                oldScriptId,
-                client: tx,
-            });
-            if (res.errors?.length) throw new Error(res.errors.join(', '));
-        }
-
-        if (saveLibraries) await saveLibraries(tx);
-
-        const hasDrafts = (await _getScriptsWithDrafts([targetScriptId], tx)).has(targetScriptId);
-        await _recordScriptImport({
-            targetScriptId,
-            sourceSiteId,
-            sourceSiteLink,
-            snapshot,
-            sourceFingerprint,
-            userId,
-            hasDrafts,
-            client: tx,
+            return {
+                screens: plan.screens.toSave.length,
+                diagnoses: plan.diagnoses.toSave.length,
+                problems: plan.problems.toSave.length,
+                hasDrafts,
+            };
         });
-
-        return {
-            screens: plan.screens.toSave.length,
-            diagnoses: plan.diagnoses.toSave.length,
-            problems: plan.problems.toSave.length,
-            hasDrafts,
-        };
     });
 }
 
@@ -3580,9 +3539,14 @@ async function getOptionsUsedOutsideScripts(
         if (typeof value === 'string') { try { value = JSON.parse(value); } catch { return []; } }
         return Array.isArray(value) ? value : [];
     };
-    const usesUnder = (screen: { keyId?: string | null; items?: any; fields?: any; }, parent: string, option: string) =>
-        ((screen.keyId || '') === parent && asArray(screen.items).some(i => i?.keyId === option)) ||
-        asArray(screen.fields).some(f => f?.keyId === parent && asArray(f?.items).some(i => i?.keyId === option));
+    // every (question key, option) pair a screen lists: its own items, and each field's items
+    const pairsUsedBy = (screen: { keyId?: string | null; items?: any; fields?: any; }, add: (parent: string, option: string) => void) => {
+        const own = `${screen.keyId || ''}`;
+        if (own) asArray(screen.items).forEach(i => { if (i?.keyId) add(own, i.keyId); });
+        asArray(screen.fields).forEach(f => {
+            if (f?.keyId) asArray(f?.items).forEach(i => { if (i?.keyId) add(f.keyId, i.keyId); });
+        });
+    };
 
     const byOption = new Map<string, Set<string>>();
     pairs.filter(p => p.parent && p.option).forEach(({ parent, option }) => {
@@ -3590,25 +3554,31 @@ async function getOptionsUsedOutsideScripts(
     });
 
     const notExcluded = (column: any) => excludeScriptIds.length ? sql`(${column} is null or ${column} not in (${sql.join(excludeScriptIds.map(id => sql`${id}`), sql`, `)}))` : sql`true`;
-    for (const [option, parents] of Array.from(byOption.entries())) {
-        // cheap text pre-filter, then the exact check per question
-        const pattern = `%${option.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    // Cheap text pre-filter for all the options at once, then the exact check per question. This used to
+    // scan the screens (published and drafts) once per option, one option after the other.
+    const OPTIONS_PER_QUERY = 1000;
+    const options = Array.from(byOption.keys());
+    for (let i = 0; i < options.length; i += OPTIONS_PER_QUERY) {
+        throwIfImportCancelled();
+        const chunk = options.slice(i, i + OPTIONS_PER_QUERY);
+        const patterns = sql`array[${sql.join(chunk.map(option => sql`${`%${escapeLikePattern(option)}%`}`), sql`, `)}]::text[]`;
         const [published, drafts] = await Promise.all([
             db.select({ keyId: screens.keyId, items: screens.items, fields: screens.fields }).from(screens).where(and(
                 isNull(screens.deletedAt),
                 notExcluded(screens.scriptId),
-                or(sql`${screens.fields}::text like ${pattern}`, sql`${screens.items}::text like ${pattern}`),
+                or(sql`${screens.fields}::text like any (${patterns})`, sql`${screens.items}::text like any (${patterns})`),
             )),
             db.select({ data: screensDrafts.data }).from(screensDrafts).where(and(
                 notExcluded(screensDrafts.scriptId),
                 notExcluded(screensDrafts.scriptDraftId),
-                sql`${screensDrafts.data}::text like ${pattern}`,
+                sql`${screensDrafts.data}::text like any (${patterns})`,
             )),
         ]);
+        // one walk over the screens found, looking each pair they list up (not every pair against every screen)
         const candidates = [...published, ...drafts.map(d => (d.data || {}) as any)];
-        parents.forEach(parent => {
-            if (candidates.some(screen => usesUnder(screen, parent, option))) used.add(pairKey(parent, option));
-        });
+        candidates.forEach(screen => pairsUsedBy(screen, (parent, option) => {
+            if (byOption.get(option)?.has(parent)) used.add(pairKey(parent, option));
+        }));
     }
     return used;
 }
@@ -3626,6 +3596,232 @@ function toDataKeySavePayload(key: Awaited<ReturnType<typeof parseImportedDataKe
         options: key.options,
         metadata: key.metadata,
     };
+}
+
+/**
+ * The scripts on this editor that use each of these keys (in their screens, fields, items, diagnoses or
+ * problems; drafts count as the current version). For the import preview's confidentiality choices: lowering
+ * a key's confidentiality changes it everywhere it is used, not only in the imported script.
+ */
+async function scriptsUsingDataKeys(uniqueKeys: string[]): Promise<Map<string, { scriptId: string; title: string }[]>> {
+    const result = new Map<string, { scriptId: string; title: string }[]>();
+    const keys = Array.from(new Set(uniqueKeys.filter(Boolean)));
+    if (!keys.length) return result;
+    try {
+        const list = (values: string[]) => sql`array[${sql.join(values.map(v => sql`${v}`), sql`, `)}]::text[]`;
+        const rows = await db.execute(sql`
+            with k(uk, pattern) as (select * from unnest(${list(keys)}, ${list(keys.map(k => `%${escapeLikePattern(k.toLowerCase())}%`))})),
+            e(sid, t) as (
+                select s.script_id::text, lower(row_to_json(s)::text) from nt_screens s
+                    where s.deleted_at is null and not exists (select 1 from nt_screens_drafts d where d.screen_id = s.screen_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_screens_drafts d
+                union all select s.script_id::text, lower(row_to_json(s)::text) from nt_diagnoses s
+                    where s.deleted_at is null and not exists (select 1 from nt_diagnoses_drafts d where d.diagnosis_id = s.diagnosis_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_diagnoses_drafts d
+                union all select s.script_id::text, lower(row_to_json(s)::text) from nt_problems s
+                    where s.deleted_at is null and not exists (select 1 from nt_problems_drafts d where d.problem_id = s.problem_id)
+                union all select coalesce(d.script_id::text, d.script_draft_id::text), lower(d.data::text) from nt_problems_drafts d
+            ),
+            used as (select distinct k.uk, e.sid from k join e on e.t like k.pattern)
+            select used.uk, used.sid,
+                coalesce(sd.data->>'title', sc.title, used.sid) as title
+            from used
+            left join nt_scripts sc on sc.script_id::text = used.sid
+            left join nt_scripts_drafts sd on sd.script_id::text = used.sid or sd.script_draft_id::text = used.sid
+            where sc.deleted_at is null
+            order by 3
+        `) as unknown as { uk: string; sid: string; title: string }[];
+        rows.forEach(r => result.set(r.uk, [...(result.get(r.uk) || []), { scriptId: r.sid, title: r.title }]));
+    } catch (e: any) {
+        // only informs the choice: the preview goes on without it
+        logger.error('scriptsUsingDataKeys ERROR', e.message);
+    }
+    return result;
+}
+
+/**
+ * Saving an imported data key also updates every other script here that uses it (the same reference
+ * update an edit in the data keys library makes), and those screens, diagnoses and problems become
+ * drafts. A dry run of that update, against what the keys will be once saved, so the preview can say so.
+ * Read-only; `excludeScriptIds` (the script being imported into) is rewritten by the import itself.
+ */
+async function previewDataKeyPropagation(params: Parameters<typeof planDataKeyPropagation>[0]): Promise<ScriptImportPreview['dataKeys']['otherScripts']> {
+    try {
+        return await planDataKeyPropagation(params);
+    } catch (e: any) {
+        // only informs the preview: it goes on without it
+        logger.error('previewDataKeyPropagation ERROR', e?.message);
+        return undefined;
+    }
+}
+
+async function planDataKeyPropagation({
+    keys,
+    excludeScriptIds,
+    userId,
+}: {
+    keys: Awaited<ReturnType<typeof parseImportedDataKeys>>['dataKeys'];
+    excludeScriptIds: string[];
+    userId?: string | null;
+}): Promise<ScriptImportPreview['dataKeys']['otherScripts']> {
+    // A key new to this library is included too: a script here may already point at its id (an older
+    // import that kept the source editor's ids), and saving the key updates that script like any other.
+    const toSave = keys.filter(k => k.uniqueKey);
+    if (!toSave.length) return undefined;
+
+    const { data: current } = await _getDataKeys({ uniqueKeys: toSave.map(k => k.uniqueKey), returnDraftsIfExist: true });
+    const currentByKey = new Map(current.map(k => [k.uniqueKey, k]));
+    type SavedKey = (typeof current)[number];
+    const next = toSave.map(k => {
+        const existing = currentByKey.get(k.uniqueKey);
+        // as _saveDataKeys builds the saved key: the stored key overlaid with the incoming patch
+        const { uuid: _uuid, ...patch } = normalizeIncomingDataKeyPatch(toDataKeySavePayload(k));
+        if (existing) return { ...existing, ...patch, uniqueKey: existing.uniqueKey } as SavedKey;
+        return { ...patch, uuid: k.uuid, uniqueKey: k.uniqueKey } as unknown as SavedKey;
+    });
+
+    const res = await _updateDataKeysRefs({ dataKeys: next, dryRun: true, userId: userId || undefined });
+    if (!res.success || !res.preview) {
+        logger.error('previewDataKeyPropagation ERROR', res.errors?.join(', '));
+        return undefined;
+    }
+
+    const excluded = new Set(excludeScriptIds);
+    type Entity = {
+        scriptId?: string | null; scriptTitle?: string | null; isDraft?: boolean; draftCreatedByUserId?: string | null;
+        screenId?: string; diagnosisId?: string; problemId?: string;
+    };
+    type Kind = 'screens' | 'diagnoses' | 'problems';
+    const idOf = (e: Entity, kind: Kind) => (kind === 'screens' ? e.screenId : kind === 'diagnoses' ? e.diagnosisId : e.problemId) || '';
+    // per script, the ids of the items that change (an item changed by both steps counts once)
+    const byScript = new Map<string, { title: string; settings: boolean } & Record<Kind, Set<string>>>();
+    const othersDraftIds = new Set<string>();
+    const entry = (scriptId: string, title?: string | null) => {
+        const found = byScript.get(scriptId) || { title: title || scriptId, settings: false, screens: new Set<string>(), diagnoses: new Set<string>(), problems: new Set<string>() };
+        byScript.set(scriptId, found);
+        return found;
+    };
+    const add = (e: Entity, kind: Kind) => {
+        const id = idOf(e, kind);
+        if (!e.scriptId || !id || excluded.has(e.scriptId)) return;
+        entry(e.scriptId, e.scriptTitle)[kind].add(id);
+        if (e.isDraft && (e.draftCreatedByUserId || null) !== (userId || null)) othersDraftIds.add(`${kind}:${id}`);
+    };
+    res.preview.screens.forEach(e => add(e as Entity, 'screens'));
+    res.preview.diagnoses.forEach(e => add(e as Entity, 'diagnoses'));
+    res.preview.problems.forEach(e => add(e as Entity, 'problems'));
+    res.preview.scriptRecords.forEach(e => {
+        if (e.scriptId && !excluded.has(e.scriptId)) entry(e.scriptId, e.scriptTitle).settings = true;
+    });
+
+    // The save's next step: where a key's name changes, conditions in the scripts the references update touched
+    // follow it ($Old -> $New, $Key = 'Old' -> 'New'), as _saveDataKeys does with _syncConditionRefsAfterReplacement.
+    // Planned on those scripts as the references update leaves them (its evidence is the renamed fields).
+    const renames = next.flatMap(k => {
+        const from = `${currentByKey.get(k.uniqueKey)?.name || ''}`.trim();
+        const to = `${k.name || ''}`.trim();
+        return from && to && from.toLowerCase() !== to.toLowerCase() ? [{ from, to }] : [];
+    });
+    const touchedScriptIds = Array.from(new Set((res.affected?.scripts || []).map(sc => sc.scriptId).filter(Boolean)));
+    if (renames.length && touchedScriptIds.length) {
+        const [screensRes, diagnosesRes, problemsRes] = await Promise.all([
+            queries._getScreens({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+            queries._getDiagnoses({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+            queries._getProblems({ scriptsIds: touchedScriptIds, returnDraftsIfExist: true }),
+        ]);
+        const overlay = <T extends Entity>(rows: T[], updatedRows: Entity[], kind: Kind) => {
+            const updatedById = new Map(updatedRows.map(e => [idOf(e, kind), e]));
+            return rows.map(row => (updatedById.get(idOf(row, kind)) || row) as T);
+        };
+        const screens = overlay(screensRes.data as Entity[], res.preview.screens as Entity[], 'screens');
+        const diagnoses = overlay(diagnosesRes.data as Entity[], res.preview.diagnoses as Entity[], 'diagnoses');
+        const problems = overlay(problemsRes.data as Entity[], res.preview.problems as Entity[], 'problems');
+        for (const scriptId of touchedScriptIds) {
+            const inScript = <T extends Entity>(rows: T[]) => rows.filter(row => `${row.scriptId || ''}` === scriptId);
+            const plan = syncScriptConditionReferences({
+                screens: inScript(screens), diagnoses: inScript(diagnoses), problems: inScript(problems), renames,
+            });
+            const byId = <T extends Entity>(rows: T[], kind: Kind) => new Map(inScript(rows).map(row => [idOf(row, kind), row]));
+            const screensById = byId(screens, 'screens');
+            const diagnosesById = byId(diagnoses, 'diagnoses');
+            const problemsById = byId(problems, 'problems');
+            plan.screens.forEach(patch => { const e = screensById.get(patch.screenId); if (e) add(e, 'screens'); });
+            plan.diagnoses.forEach(patch => { const e = diagnosesById.get(patch.diagnosisId); if (e) add(e, 'diagnoses'); });
+            plan.problems.forEach(patch => { const e = problemsById.get(patch.problemId); if (e) add(e, 'problems'); });
+        }
+    }
+    if (!byScript.size) return undefined;
+    const othersDrafts = othersDraftIds.size;
+
+    // A script whose settings change gets a draft, and a publish checks every NUID Search field of a
+    // drafted script. Say which of them would still stop a publish once the import is in (the update
+    // links what it safely can by name), so it is no surprise at publish time.
+    const publishBlockers = await previewNuidPublishBlockers({
+        scriptRecords: res.preview.scriptRecords.filter(e => e.scriptId && !excluded.has(e.scriptId)),
+        incomingKeys: next,
+    });
+
+    const scripts = Array.from(byScript.entries()).map(([scriptId, e]) => ({
+        scriptId, title: e.title, screens: e.screens.size, diagnoses: e.diagnoses.size, problems: e.problems.size, settings: e.settings,
+    })).sort((a, b) =>
+        (b.screens + b.diagnoses + b.problems) - (a.screens + a.diagnoses + a.problems) || a.title.localeCompare(b.title));
+    return {
+        scripts: scripts.slice(0, 50),
+        totalScripts: scripts.length,
+        screens: scripts.reduce((sum, e) => sum + e.screens, 0),
+        diagnoses: scripts.reduce((sum, e) => sum + e.diagnoses, 0),
+        problems: scripts.reduce((sum, e) => sum + e.problems, 0),
+        othersDrafts,
+        ...(publishBlockers.length ? { publishBlockers } : {}),
+    };
+}
+
+/**
+ * The NUID Search publish errors the scripts an import rewrites would have afterwards, checked as the
+ * publish checks them: only scripts with NUID Search on, against the library as the import leaves it.
+ * Never fails the preview: it only informs.
+ */
+async function previewNuidPublishBlockers({
+    scriptRecords,
+    incomingKeys,
+}: {
+    scriptRecords: { scriptId: string; scriptTitle?: string; nuidSearchFields: ScriptField[] }[];
+    incomingKeys: { uniqueKey?: string | null; uuid?: string | null }[];
+}): Promise<NonNullable<NonNullable<ScriptImportPreview['dataKeys']['otherScripts']>['publishBlockers']>> {
+    try {
+        if (!scriptRecords.length) return [];
+        const ids = scriptRecords.map(e => e.scriptId);
+        const [published, drafts, library] = await Promise.all([
+            db.select({ scriptId: scriptsTable.scriptId, title: scriptsTable.title, enabled: scriptsTable.nuidSearchEnabled })
+                .from(scriptsTable).where(and(inArray(scriptsTable.scriptId, ids), isNull(scriptsTable.deletedAt))),
+            db.select({ scriptId: scriptsDrafts.scriptId, scriptDraftId: scriptsDrafts.scriptDraftId, data: scriptsDrafts.data })
+                .from(scriptsDrafts).where(or(inArray(scriptsDrafts.scriptId, ids), inArray(scriptsDrafts.scriptDraftId, ids))),
+            _getDataKeys({ returnDraftsIfExist: true }),
+        ]);
+        if (library.errors?.length) throw new Error(library.errors.join(', '));
+        const enabled = new Map<string, { title?: string | null; enabled: boolean }>();
+        published.forEach(row => enabled.set(row.scriptId, { title: row.title, enabled: !!row.enabled }));
+        drafts.forEach(row => {
+            const id = `${row.scriptDraftId || row.scriptId || ''}`;
+            if (id) enabled.set(id, { title: row.data?.title, enabled: !!row.data?.nuidSearchEnabled });
+        });
+        const index = indexDataKeysById([...(library.data || []), ...incomingKeys] as any);
+        const getLibraryKey = (id: string) => index.get(id) as any;
+
+        return scriptRecords.flatMap(record => {
+            const script = enabled.get(record.scriptId);
+            if (!script?.enabled) return [];
+            const title = `${script.title || record.scriptTitle || record.scriptId}`;
+            const errors = collectNuidSearchPublishErrors(
+                [{ title, nuidSearchEnabled: true, nuidSearchFields: record.nuidSearchFields }],
+                { getLibraryKey },
+            ).map(line => line.startsWith(`${title}: `) ? line.slice(title.length + 2) : line);
+            return errors.length ? [{ scriptId: record.scriptId, title, errors }] : [];
+        });
+    } catch (e: any) {
+        logger.error('previewNuidPublishBlockers ERROR', e.message);
+        return [];
+    }
 }
 
 /**
@@ -3694,6 +3890,11 @@ async function exportScriptsViaRemoteImport({
     let failedPolls = 0;
     let first = true;
     while (true) {
+        // This editor's own job was stopped (its watchdog): stop waiting for the target. The import there
+        // goes on (or is stopped by its own watchdog); the message says so.
+        if (currentImportSignal()?.aborted) {
+            return { success: false, errors: [`Stopped waiting for ${targetName}: the export ran too long. ${targetName} may still finish the import: check its drafts before trying again.`], info, };
+        }
         let data: { started?: boolean } & Awaited<ReturnType<typeof saveScriptsWithItems>> & { preview?: ScriptImportPreview[] };
         try {
             const res = await axiosClient.post('/api/scripts/copy', first ? body : { ...body, resume: true }, { headers });
@@ -3767,6 +3968,11 @@ async function copyScriptsInternal(params?: {
      * diagnoses and problems that only exist here. Defaults to true.
      */
     keepTargetOnly?: boolean;
+    /**
+     * Data keys (this editor's uniqueKeys) to lower to the source's confidentiality. An import never lowers
+     * confidentiality otherwise; the preview lists the keys concerned (dataKeys.confidentiality).
+     */
+    lowerConfidentiality?: string[];
 }): Promise<Awaited<ReturnType<typeof saveScriptsWithItems>> & {
     warnings?: string[];
     preview?: ScriptImportPreview[];
@@ -3798,6 +4004,7 @@ async function copyScriptsInternal(params?: {
         dryRun,
         confirmSourceMismatch,
         keepTargetOnly = true,
+        lowerConfidentiality = [],
     } = { ...params };
 
     const broadcastActionInProgress = (action: string, loading: boolean) => {
@@ -3865,6 +4072,8 @@ async function copyScriptsInternal(params?: {
 
         let scripts: GetScriptsWithItemsResponse = { data: [], };
         let dataKeysToSave: Awaited<ReturnType<typeof parseImportedDataKeys>>['dataKeys'] = [];
+        // Keys the source has less confidential than this editor (the person importing decides), by uniqueKey.
+        const confidentialityChoices = new Map<string, NonNullable<ScriptImportPreview['dataKeys']['confidentiality']>[0]>();
         let dffItemsToSave: Awaited<ReturnType<typeof getScriptsWithItems>>['data'][0]['drugsLibrary'] = [];
         const dataKeySnapshots: Record<string, ScriptImportSnapshot['dataKeys']> = {};
 
@@ -3908,6 +4117,7 @@ async function copyScriptsInternal(params?: {
                 return { success: false, errors: [`Script(s) not found on the source site: ${scriptsIds.join(', ')}`], info, };
             }
 
+            throwIfImportCancelled();
             if (!dryRun) {
                 step = `copying files from ${siteName}`;
                 const uploadRes = await uploadRemoteFiles({
@@ -3916,6 +4126,12 @@ async function copyScriptsInternal(params?: {
                     remoteSiteId: fromRemoteSiteId,
                 });
                 importedFiles = uploadRes.data;
+                // The import goes on without these: the screens keep pointing at wherever the file is stored now
+                // (the source editor, or another editor the source took it from).
+                const fileErrors = Array.from(new Set(uploadRes.errors || []));
+                if (fileErrors.length) {
+                    warnings.push(`Some images could not be copied to this editor, so they still point to where they are stored: ${fileErrors.slice(0, 5).join('; ')}${fileErrors.length > 5 ? ` (and ${fileErrors.length - 5} more)` : ''}`);
+                }
             }
 
             timings['remote_fetch'] = importedDataKeysRes.time + res.time;
@@ -3939,6 +4155,7 @@ async function copyScriptsInternal(params?: {
 
         const runLocally = async (): Promise<typeof response | null> => {
             step = 'checking this editor';
+            throwIfImportCancelled();
             if (overWriteScriptWithId) {
                 const blocked = await getOtherDraftOwners(overWriteScriptWithId, userId);
                 if (blocked) return { success: false, errors: [blocked], info, };
@@ -3957,8 +4174,11 @@ async function copyScriptsInternal(params?: {
 
             if (fromRemoteSiteId) {
                 step = 'working out what changed';
-                scripts.data.forEach(({ dataKeys, drugsLibrary }) => {
-                    scrappedDataKeys = [...scrappedDataKeys, ...dataKeys];
+                // Every script carries the same list (the keys scraped from all the imported scripts together,
+                // see loadRemoteScriptsWithItems): concatenating them gave one copy per script, each one parsed
+                // again for every script.
+                scrappedDataKeys = scripts.data[0]?.dataKeys || [];
+                scripts.data.forEach(({ drugsLibrary }) => {
                     dffItemsToSave = [...dffItemsToSave, ...drugsLibrary];
                 });
 
@@ -3971,9 +4191,12 @@ async function copyScriptsInternal(params?: {
                 const mode = overwriteDataKeys ? 'three_way' as const : 'additive' as const;
 
                 let index = -1;
+                const savedUniqueKeys = new Set<string>();
                 const parseImportedStartedAt = Date.now();
+                confidentialityChoices.clear();
                 for (const s of scripts.data) {
                     index++;
+                    throwIfImportCancelled();
                     // Only the source's published state is imported; say so when it has more.
                     if ((s as any).hasChangedItems || (s as any).hasDeletedItems || (s as any).isDraft) {
                         warnings.push(`"${s.title}" has unpublished changes on the source editor. They are not part of this import until they are published there.`);
@@ -3990,6 +4213,7 @@ async function copyScriptsInternal(params?: {
                         mode,
                         baseDataKeys: mergeBase?.base?.dataKeys || null,
                         takenUniqueKeys,
+                        lowerConfidentiality: Array.isArray(lowerConfidentiality) ? lowerConfidentiality.map(k => `${k}`) : [],
                     };
                     let parsed = await parseImportedDataKeys(parseArgs);
 
@@ -4025,8 +4249,20 @@ async function copyScriptsInternal(params?: {
                         dataKeys.filter(k => k.isReferenced).map(k => [k.uniqueKey, k.sourceSnapshot]),
                     );
 
+                    dataKeys.filter(k => k.isReferenced && k.confidentiality).forEach(k => {
+                        if (confidentialityChoices.has(k.uniqueKey)) return;
+                        confidentialityChoices.set(k.uniqueKey, {
+                            uniqueKey: k.uniqueKey,
+                            label: k.label || k.name,
+                            name: k.name,
+                            ...k.confidentiality!,
+                        });
+                    });
+
                     dataKeys.filter(k => k.canSave).forEach(k => {
-                        if (!dataKeysToSave.some(saved => saved.uniqueKey === k.uniqueKey)) dataKeysToSave.push(k);
+                        if (savedUniqueKeys.has(k.uniqueKey)) return;
+                        savedUniqueKeys.add(k.uniqueKey);
+                        dataKeysToSave.push(k);
                     });
                 }
 
@@ -4035,9 +4271,13 @@ async function copyScriptsInternal(params?: {
 
 
             // The same drug can come with several scripts.
-            dffItemsToSave = dffItemsToSave
-                .filter(item => !!item?.key)
-                .filter((item, i, all) => all.findIndex(other => `${other.key}`.toLowerCase() === `${item.key}`.toLowerCase()) === i);
+            const seenDrugKeys = new Set<string>();
+            dffItemsToSave = dffItemsToSave.filter(item => {
+                const key = `${item?.key || ''}`.toLowerCase();
+                if (!item?.key || seenDrugKeys.has(key)) return false;
+                seenDrugKeys.add(key);
+                return true;
+            });
 
             const dataKeysPreview: ScriptImportPreview['dataKeys'] = {
                 created: dataKeysToSave.filter(k => k.isNew).length,
@@ -4051,7 +4291,12 @@ async function copyScriptsInternal(params?: {
                     removed: k.removedOptions.length,
                     changed: k.changedProps,
                 })),
+                ...(confidentialityChoices.size ? { confidentiality: Array.from(confidentialityChoices.values()) } : {}),
             };
+            if (dryRun && dataKeysPreview.confidentiality?.length) {
+                const usedIn = await scriptsUsingDataKeys(dataKeysPreview.confidentiality.map(c => c.uniqueKey));
+                dataKeysPreview.confidentiality.forEach(c => { c.usedIn = usedIn.get(c.uniqueKey) || []; });
+            }
 
             // Drugs and data keys are saved in the same transaction as the scripts: if any part fails,
             // nothing is saved (screens referencing options their data key doesn't have, or the reverse).
@@ -4099,6 +4344,7 @@ async function copyScriptsInternal(params?: {
                 const source = scripts.data[0] as unknown as RemoteScriptWithItems;
                 const targetScriptId = overWriteScriptWithId!;
 
+                throwIfImportCancelled();
                 const plan = await planMergeImport({
                     source,
                     targetScriptId,
@@ -4119,6 +4365,12 @@ async function copyScriptsInternal(params?: {
                     sourceMismatch = `The source script "${source.title}" does not have the same title as this script ("${plan.target.script.title}"). Check the script ID before importing.`;
                 }
 
+                if (dryRun) {
+                    dataKeysPreview.otherScripts = await previewDataKeyPropagation({
+                        keys: dataKeysToSave, excludeScriptIds: [targetScriptId], userId,
+                    });
+                }
+
                 const preview: ScriptImportPreview = {
                     ...plan.preview,
                     upToDate: plan.preview.upToDate && !dataKeysToSave.length,
@@ -4134,6 +4386,7 @@ async function copyScriptsInternal(params?: {
                 }
 
                 step = 'saving the scripts';
+                throwIfImportCancelled();
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, true);
                 const saveScriptsStartedAt = Date.now();
                 try {
@@ -4174,6 +4427,12 @@ async function copyScriptsInternal(params?: {
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, false);
             } else if (scripts.data.length) {
                 if (dryRun) {
+                    dataKeysPreview.otherScripts = await previewDataKeyPropagation({
+                        keys: dataKeysToSave,
+                        // copied over an existing script: that one is replaced by the import itself
+                        excludeScriptIds: overWriteScriptWithId ? [overWriteScriptWithId] : [],
+                        userId,
+                    });
                     const preview: ScriptImportPreview[] = scripts.data.map(s => ({
                         mode: 'new_copy',
                         sourceScript: { scriptId: s.scriptId, title: s.title || '' },
@@ -4196,55 +4455,59 @@ async function copyScriptsInternal(params?: {
                 }
 
                 step = 'saving the scripts';
+                throwIfImportCancelled();
                 await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_scripts, true);
 
                 const saveScriptsStartedAt = Date.now();
                 try {
                     response = await db.transaction(async (tx) => {
-                        await lockContentWritesInTransaction(tx);
-                        const res = await saveScriptsWithItems({
-                            client: tx,
-                            uploadedFiles: importedFiles,
-                            data: scripts.data.map(s => ({
-                                ...(withoutKeys(s, IMPORT_ROW_KEYS) as typeof s),
-                                overWriteScriptWithId,
-                                keepSourceIds: !!fromRemoteSiteId && syncSettings.role !== 'off' && syncSettings.keepSameIds,
-                                draftOrigin: fromRemoteSiteId ? 'import' : 'editor',
-                                hospitalId: undefined!,
-                                hospitalName: undefined!,
-                            })),
-                        });
-                        if (!res.success || res.errors?.length) throw new ImportRolledBack(res);
+                        // listening first: a stop also cancels the wait for the database lock
+                        return withImportCancellation(tx, async () => {
+                            await lockContentWritesInTransaction(tx);
+                            const res = await saveScriptsWithItems({
+                                client: tx,
+                                uploadedFiles: importedFiles,
+                                data: scripts.data.map(s => ({
+                                    ...(withoutKeys(s, IMPORT_ROW_KEYS) as typeof s),
+                                    overWriteScriptWithId,
+                                    keepSourceIds: !!fromRemoteSiteId && syncSettings.role !== 'off' && syncSettings.keepSameIds,
+                                    draftOrigin: fromRemoteSiteId ? 'import' : 'editor',
+                                    hospitalId: undefined!,
+                                    hospitalName: undefined!,
+                                })),
+                            });
+                            if (!res.success || res.errors?.length) throw new ImportRolledBack(res);
 
-                        // Remember where each new copy came from, so a later import into it can merge.
-                        if (fromRemoteSiteId) {
-                            for (const [newScriptId, maps] of Object.entries(res.importIdMaps || {})) {
-                                const source = scripts.data.find(s => s.scriptId === maps.sourceScriptId);
-                                if (!source) continue;
-                                await _recordScriptImport({
-                                    targetScriptId: newScriptId,
-                                    sourceSiteId: fromRemoteSiteId,
-                                    sourceSiteLink: siteUrl,
-                                    sourceFingerprint: sourceFingerprints.get(source.scriptId) || null,
-                                    userId,
-                                    hasDrafts: true,
-                                    snapshot: {
-                                        sourceScriptId: source.scriptId,
-                                        importedAt: new Date().toISOString(),
-                                        script: scriptImportProps(source),
-                                        screens: source.screens as any[],
-                                        diagnoses: source.diagnoses as any[],
-                                        problems: source.problems as any[],
-                                        dataKeys: dataKeySnapshots[source.scriptId] || {},
-                                        idMap: { screens: maps.screens, diagnoses: maps.diagnoses, problems: maps.problems },
-                                    },
-                                    client: tx,
-                                });
+                            // Remember where each new copy came from, so a later import into it can merge.
+                            if (fromRemoteSiteId) {
+                                for (const [newScriptId, maps] of Object.entries(res.importIdMaps || {})) {
+                                    const source = scripts.data.find(s => s.scriptId === maps.sourceScriptId);
+                                    if (!source) continue;
+                                    await _recordScriptImport({
+                                        targetScriptId: newScriptId,
+                                        sourceSiteId: fromRemoteSiteId,
+                                        sourceSiteLink: siteUrl,
+                                        sourceFingerprint: sourceFingerprints.get(source.scriptId) || null,
+                                        userId,
+                                        hasDrafts: true,
+                                        snapshot: {
+                                            sourceScriptId: source.scriptId,
+                                            importedAt: new Date().toISOString(),
+                                            script: scriptImportProps(source),
+                                            screens: source.screens as any[],
+                                            diagnoses: source.diagnoses as any[],
+                                            problems: source.problems as any[],
+                                            dataKeys: dataKeySnapshots[source.scriptId] || {},
+                                            idMap: { screens: maps.screens, diagnoses: maps.diagnoses, problems: maps.problems },
+                                        },
+                                        client: tx,
+                                    });
+                                }
                             }
-                        }
 
-                        await saveLibraries(tx);
-                        return res;
+                            await saveLibraries(tx);
+                            return res;
+                        });
                     });
                     void recomputeScriptsConditionErrors(response.savedScriptIds || []);
                 } catch (e: any) {
@@ -4278,6 +4541,8 @@ async function copyScriptsInternal(params?: {
         const early = dryRun ? await runLocally() : await withContentWriteLock({
             label: describeImport(),
             maxWaitMs: IMPORT_WRITE_WAIT_MS,
+            // an import stopped by its watchdog stops waiting too
+            signal: currentImportSignal(),
             onWait: () => {
                 step = 'waiting for another change on this editor to finish';
                 void broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.waiting_for_other_changes, true);

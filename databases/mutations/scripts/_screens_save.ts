@@ -12,6 +12,7 @@ import { normalizeSelectionRuleItems, validateSelectionRules } from '@/lib/selec
 import { assertDraftOwner } from "@/lib/server/draft-owner";
 import { normalizeScreenTableConfig, tableCollectionName, tableLegacyCollectionLabel, validateScreenTable } from '@/lib/screen-table-config';
 import { queueContentWrite } from "@/lib/server/content-write-lock";
+import { throwIfImportCancelled } from "@/lib/server/import-cancellation";
 import { describeError } from '@/lib/server/db-errors';
 
 
@@ -254,6 +255,8 @@ async function _saveScreensNow({ data, broadcastAction, userId, client, draftOri
         await assertDraftOwner(userId);
         let index = 0;
         for (const { screenId: itemScreenId, baseRevision: _baseRevision, revision: _revision, ...item } of data) {
+            // an import stopped by its watchdog (outside the per-item catch, so it ends the save)
+            throwIfImportCancelled();
             try {
                 index++;
                 const normalized = normalizeScreenSelectionRuleItemIds(item);

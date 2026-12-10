@@ -140,8 +140,34 @@ export function Drugs({
         })
     }, [setValue, items, confirm]);
 
+    const [selected, setSelected] = useState<{
+        data: typeof items[0];
+        index: number;
+    }>();
+
     return (
         <>
+            {!!selected && (
+                <Item 
+                    disabled={disabled} 
+                    form={form}
+                    itemTypeInfo={itemTypeInfo}
+                    item={selected}
+                    open
+                    onClose={() => setSelected(undefined)}
+                >
+                    {({ extraProps }) => (
+                        <DialogTrigger 
+                            {...extraProps}
+                            className={cn(extraProps?.className, 'w-full')}
+                        >
+                            <Edit className="w-4 h-4 mr-2" />
+                            <span>{disabled ? 'View' : 'Edit'}</span>
+                        </DialogTrigger>
+                    )}
+                </Item>
+            )}
+
             <DataTable 
                 title={title}
                 sortable={!disabled}
@@ -205,8 +231,13 @@ export function Drugs({
                                     </DropdownMenuTrigger>
 
                                     <DropdownMenuContent>
-                                        <DropdownMenuItem asChild>
-                                            <Item 
+                                        <DropdownMenuItem 
+                                            onClick={() => setSelected({
+                                                data: item,
+                                                index: rowIndex,
+                                            })}
+                                        >
+                                            {/* <Item 
                                                 disabled={disabled} 
                                                 form={form}
                                                 itemTypeInfo={itemTypeInfo}
@@ -224,7 +255,9 @@ export function Drugs({
                                                         <span>{disabled ? 'View' : 'Edit'}</span>
                                                     </DialogTrigger>
                                                 )}
-                                            </Item>
+                                            </Item> */}
+                                            <Edit className="w-4 h-4 mr-2" />
+                                            <span>{disabled ? 'View' : 'Edit'}</span>
                                         </DropdownMenuItem>
 
                                         {/* <DropdownMenuItem 

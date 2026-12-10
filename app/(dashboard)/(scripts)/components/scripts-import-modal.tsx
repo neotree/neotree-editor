@@ -23,6 +23,7 @@ import socket  from '@/lib/socket';
 import type { ScriptImportPreview } from "@/lib/script-import-preview";
 import { ScriptImportPreviewSummary } from "./script-import-preview";
 import { ImportSourcePicker } from "./import-source-picker";
+import { ImportConfidentialityChoices, publishNote } from "./import-confidentiality-choices";
 import { Title } from "./title";
 
 type Step = 'source' | 'review' | 'running' | 'done' | 'error';
@@ -116,6 +117,13 @@ export function ScriptsImportModal({
     const [keepTargetOnly, setKeepTargetOnly] = useState(true);
     const [confirmSourceMismatch, setConfirmSourceMismatch] = useState(false);
     const [confirmed, setConfirmed] = useState(false);
+    // Data keys the source has less confidential: the ones chosen to be lowered, and the choices the current
+    // preview was made with (importing needs the preview to show them).
+    const [lowerConfidentiality, setLowerConfidentiality] = useState<string[]>([]);
+    const [previewedLowerConfidentiality, setPreviewedLowerConfidentiality] = useState<string[]>([]);
+    const [confidentialityAcknowledged, setConfidentialityAcknowledged] = useState(false);
+    // the choices a running preview was asked with (they count as previewed once it succeeds)
+    const runningLowerConfidentiality = useRef<string[]>([]);
 
     const running = step === 'running';
     const [targetTitle, setTargetTitle] = useState('');
@@ -133,9 +141,26 @@ export function ScriptsImportModal({
         setPreview(null);
         setConfirmed(false);
         setConfirmSourceMismatch(false);
+        setLowerConfidentiality([]);
+        setPreviewedLowerConfidentiality([]);
+        setConfidentialityAcknowledged(false);
         if (step === 'review') setStep('source');
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [siteId, scriptIds.join(','), dataKeysMode, drugsMode]);
+
+    // one list for all the previewed scripts (they share the data key library)
+    const confidentialityItems = useMemo(() => {
+        const byKey = new Map<string, NonNullable<ScriptImportPreview['dataKeys']['confidentiality']>[0]>();
+        (preview || []).forEach(p => (p.dataKeys.confidentiality || []).forEach(c => { if (!byKey.has(c.uniqueKey)) byKey.set(c.uniqueKey, c); }));
+        return Array.from(byKey.values());
+    }, [preview]);
+    const confidentialityPending = useMemo(() => {
+        const previewed = new Set(previewedLowerConfidentiality);
+        return lowerConfidentiality.length !== previewed.size || lowerConfidentiality.some(k => !previewed.has(k));
+    }, [lowerConfidentiality, previewedLowerConfidentiality]);
+    const loweredConfidentiality = confidentialityItems.filter(c => previewedLowerConfidentiality.includes(c.uniqueKey));
+    // a choice changes what is imported: the acknowledgement is for the choices as they are
+    useEffect(() => { setConfidentialityAcknowledged(false); }, [lowerConfidentiality]);
 
     const sourceMismatch = preview?.find(p => p.requiresConfirmation?.sourceMismatch)?.requiresConfirmation?.sourceMismatch;
     const allUpToDate = !!preview?.length && preview.every(p => p.upToDate);
@@ -150,6 +175,9 @@ export function ScriptsImportModal({
         setConfirmed(false);
         setConfirmSourceMismatch(false);
         setKeepTargetOnly(true);
+        setLowerConfidentiality([]);
+        setPreviewedLowerConfidentiality([]);
+        setConfidentialityAcknowledged(false);
         setScriptIds(defaultSourceScriptId ? [defaultSourceScriptId] : []);
         setRequestKey(newRequestKey());
     };
@@ -174,6 +202,7 @@ export function ScriptsImportModal({
         }
         if (dryRun) {
             setPreview(res.preview || []);
+            setPreviewedLowerConfidentiality(runningLowerConfidentiality.current);
             setStep('review');
             return;
         }
@@ -246,7 +275,10 @@ export function ScriptsImportModal({
             dryRun,
             confirmSourceMismatch,
             keepTargetOnly,
+            // only meaningful when the source's changes are applied (adding never lowers confidentiality)
+            lowerConfidentiality: dataKeysMode === 'apply' ? lowerConfidentiality : [],
         };
+        if (dryRun) runningLowerConfidentiality.current = requestBody.lowerConfidentiality;
         try {
             const res = (await axios.post('/api/scripts/copy', requestBody)).data as { started?: boolean; } & CopyResult;
             if (!res.started) return handleRunResult(res, dryRun);
@@ -263,8 +295,11 @@ export function ScriptsImportModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [keepTargetOnly]);
 
+    const loweringAny = lowerConfidentiality.length > 0;
     const importBlockedReason = !preview ? 'Preview the changes first.'
+        : confidentialityPending ? 'Update the preview with your confidentiality choices.'
         : allUpToDate ? null
+        : (loweringAny && !confidentialityAcknowledged) ? 'Confirm the confidentiality change.'
         : (sourceMismatch && !confirmSourceMismatch) ? 'Confirm the source script above.'
         : (isOverwriteImport && !confirmed) ? 'Tick the confirmation to import.'
         : null;
@@ -400,15 +435,19 @@ export function ScriptsImportModal({
                             <>
                                 <Button variant="ghost" onClick={() => setStep('source')}>Back</Button>
                                 <div className="flex-1" />
-                                {allUpToDate ? (
+                                {allUpToDate && !confidentialityPending ? (
                                     <Button onClick={close}>Close</Button>
                                 ) : (
                                     <>
                                         {!!importBlockedReason && <span className="text-xs text-muted-foreground">{importBlockedReason}</span>}
-                                        <Button variant="outline" onClick={() => run(true)}>Refresh preview</Button>
-                                        <Button onClick={() => run(false)} disabled={!!importBlockedReason}>
-                                            Import as drafts
+                                        <Button variant={confidentialityPending ? 'default' : 'outline'} onClick={() => run(true)}>
+                                            {confidentialityPending ? 'Update preview' : 'Refresh preview'}
                                         </Button>
+                                        {!allUpToDate && (
+                                            <Button onClick={() => run(false)} disabled={!!importBlockedReason}>
+                                                Import as drafts
+                                            </Button>
+                                        )}
                                     </>
                                 )}
                             </>
@@ -514,6 +553,17 @@ export function ScriptsImportModal({
                                 <ScriptImportPreviewSummary key={p.sourceScript.scriptId} preview={p} />
                             ))}
 
+                            <ImportConfidentialityChoices
+                                items={confidentialityItems}
+                                value={lowerConfidentiality}
+                                applied={previewedLowerConfidentiality}
+                                onChange={setLowerConfidentiality}
+                                onUpdatePreview={() => run(true)}
+                                acknowledged={confidentialityAcknowledged}
+                                onAcknowledgedChange={setConfidentialityAcknowledged}
+                                disabled={disabled}
+                            />
+
                             {needsKeepChoice && (
                                 <div className="flex gap-x-2">
                                     <Checkbox id="keepTargetOnly" checked={keepTargetOnly} onCheckedChange={() => setKeepTargetOnly(!keepTargetOnly)} />
@@ -576,6 +626,19 @@ export function ScriptsImportModal({
                                     )}
                                 </div>
                             </div>
+                            {!doneUpToDate && !!previewedLowerConfidentiality.length && (
+                                <div className="flex gap-x-3 rounded-md border px-3 py-2 text-sm">
+                                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                                    <div>
+                                        Confidentiality lowered to match the source for {previewedLowerConfidentiality.length === 1 ? '1 data key' : `${previewedLowerConfidentiality.length} data keys`}
+                                        {(() => {
+                                            const names = loweredConfidentiality.map(c => c.label);
+                                            return names.length ? `: ${names.slice(0, 6).join(', ')}${names.length > 6 ? ', \u2026' : ''}` : '';
+                                        })()}.
+                                        <span className="text-muted-foreground"> {publishNote(loweredConfidentiality)}</span>
+                                    </div>
+                                </div>
+                            )}
                             {!!result.warnings?.length && (
                                 <ErrorCard color="warning">
                                     <div className="py-2 text-sm">

@@ -28,7 +28,8 @@ export function SafeHtml({
     useIsomorphicLayoutEffect(() => {
         const el = ref.current;
         if (!el) return;
-        el.replaceChildren(DOMPurify.sanitize(`${html ?? ''}`, { RETURN_DOM_FRAGMENT: true }));
+        const node = DOMPurify.sanitize(`${html ?? ''}`, { RETURN_DOM_FRAGMENT: true });
+        if (node) el.replaceChildren(node);
     }, [html]);
 
     return <div ref={ref} className={className} />;

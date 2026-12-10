@@ -30,6 +30,8 @@ import { getScriptsWithConditionErrors, getScriptsWithFieldKeyCollisions, recomp
 import { describeFieldKeyCollisionCounts } from "@/lib/field-key-collisions"
 import type { PublishDataResponse } from "@/lib/publish-data"
 import { collectNuidSearchPublishErrors } from "@/lib/nuid-search/fields"
+import { planNuidSearchRelinks, summariseNuidRelinkPlan } from "@/lib/server/nuid-relink"
+import type { NuidSearchPublishDetails } from "@/lib/publish-data"
 import { indexDataKeysById } from "@/lib/nuid-search/resolve"
 import db from "@/databases/pg/drizzle"
 import { describeWriter, runContentTransaction } from "@/lib/server/content-write-lock"
@@ -1497,6 +1499,33 @@ export async function publishData({ scope, allowConfidentialDowngrade }: { scope
       nuidSearchFields: row.data?.nuidSearchFields,
     })), { getLibraryKey: (keyId) => nuidLibraryIndex.get(keyId) })
     if (nuidErrors.length) {
+      // Offer the safe fix with the error: fields linked to no key of this library that have exactly
+      // one library key of their name and kind, in these drafts (and, the same problem, elsewhere).
+      try {
+        const [inDrafts, everywhere] = await Promise.all([
+          planNuidSearchRelinks({ draftsOf: userId, includePublished: false, actingUserId: publisherUserId }),
+          planNuidSearchRelinks({ draftsOf: userId, includePublished: true, actingUserId: publisherUserId }),
+        ])
+        const nuidSearch: NuidSearchPublishDetails = {
+          errors: nuidErrors,
+          scope: scope === 1 ? 1 : 0,
+          relinkable: summariseNuidRelinkPlan(inDrafts).relinkable,
+          scripts: inDrafts.scripts.map((s) => ({
+            scriptId: s.scriptId,
+            title: s.title,
+            relinked: s.relinked.map((r) => ({ key: r.key, label: r.label, fromKeyId: r.fromKeyId, toKeyId: r.toKeyId, toLabel: r.toLabel })),
+            unresolved: s.unresolved.map((u) => ({ key: u.key, label: u.label, reason: u.reason })),
+          })),
+          elsewhere: everywhere.scripts
+            .filter((s) => !s.isDraft && s.relinked.length)
+            .map((s) => ({ scriptId: s.scriptId, title: s.title, relinkable: s.relinked.length })),
+          othersDrafts: inDrafts.othersDrafts,
+        }
+        results.blockingDetails = { ...(results.blockingDetails || {}), nuidSearch }
+      } catch (e: any) {
+        // the error below is what matters; the offer is a convenience
+        logger.error("publishData NUID relink plan ERROR", e.message)
+      }
       const top = nuidErrors.slice(0, 10).map((line) => `• ${line}`)
       if (nuidErrors.length > top.length) top.push(`• …and ${nuidErrors.length - top.length} more`)
       throw new Error([
