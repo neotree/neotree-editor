@@ -5,6 +5,7 @@ import { _getDevice } from "@/databases/queries/devices";
 import { _getDatesWhenUpdatesWereMade } from "@/databases/queries/ops";
 import { _getEditorInfo } from "@/databases/queries/editor-info";
 import { _saveDevices } from "@/databases/mutations/devices";
+import { getUidCounterFloor } from "@/lib/device-uid";
 import { createDeviceAuthSecret, verifyDeviceSignature } from "@/lib/device-credentials";
 
 /**
@@ -88,6 +89,9 @@ export async function getDevice(deviceId: string, opts?: { req?: NextRequest }) 
                 details: device?.details,
                 device_id: device?.deviceId,
                 device_hash: device?.deviceHash,
+                // Where a tablet whose own session counter is behind this device's reported count must
+                // resume so no UID number is reused (0 = nothing reported yet).
+                uid_counter_floor: getUidCounterFloor((device?.details as any)?.scripts_count),
                 device_auth_secret: revealSecret ? device?.deviceAuthSecret : undefined,
                 device_auth_secret_rotated_at: revealSecret ? device?.deviceAuthSecretRotatedAt : undefined,
                 device_auth_secret_set: !!device?.deviceAuthSecret,

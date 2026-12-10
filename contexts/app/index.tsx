@@ -31,6 +31,7 @@ type AppContextProviderProps = Omit<typeof opsActions, 'setMode' | 'getMode'> &
     Awaited<ReturnType<typeof opsActions.getEditorDetails>> &
     Awaited<ReturnType<typeof getAuthenticatedUserWithRoles>> &
     {
+        country: string;
         sys: Awaited<ReturnType<typeof sysActions.getSys>>;
         sites: Awaited<ReturnType<typeof getSitesWithoutConfidentialData>>['data'];
         getSites: typeof getSitesWithoutConfidentialData;
