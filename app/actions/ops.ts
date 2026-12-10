@@ -32,7 +32,13 @@ import { collectNuidSearchPublishErrors } from "@/lib/nuid-search/fields"
 import { planNuidSearchRelinks, summariseNuidRelinkPlan } from "@/lib/server/nuid-relink"
 import type { NuidSearchPublishDetails } from "@/lib/publish-data"
 import { indexDataKeysById } from "@/lib/nuid-search/resolve"
-import { buildDataContract, describeContractDiff, diffDataContracts, toDataContractWarning } from "@/lib/data-contract"
+import {
+  buildDataContract,
+  describeContractDiff,
+  diffDataContracts,
+  screensAfterPublish,
+  toDataContractWarning,
+} from "@/lib/data-contract"
 import db from "@/databases/pg/drizzle"
 import { describeWriter, runContentTransaction } from "@/lib/server/content-write-lock"
 import {
@@ -1521,21 +1527,36 @@ export async function publishData({ scope, allowConfidentialDowngrade, allowData
 
     // Data contract: compare the data the app would produce before and after this
     // publish. Removed keys, changed types and removed options break sessions
-    // already on devices and the data pipeline that reads them.
-    const [liveScreens, nextScreens] = await Promise.all([
-      scriptsQueries._getScreens({ scriptsIds: publishScope, returnDraftsIfExist: false }),
-      scriptsQueries._getScreens({ scriptsIds: publishScope, returnDraftsIfExist: true }),
-    ])
-    const contractChanges = diffDataContracts(buildDataContract(liveScreens.data), buildDataContract(nextScreens.data))
-    const titles = new Map(nextScreens.data.concat(liveScreens.data).map((s) => [s.scriptId, s.scriptTitle]))
-    const dataContract = toDataContractWarning(contractChanges, (id) => titles.get(id))
-    // Stop before publishing so the publisher can cancel, discard or confirm (allowDataContractChanges).
-    // (Set on `results`: the finally block below returns it, overriding any other return value.)
-    if (dataContract && !allowDataContractChanges) {
-      results.success = false
-      results.errors = describeContractDiff(contractChanges, (id) => titles.get(id))
-      results.blockingDetails = { dataContract }
-      return results
+    // already on devices and the data pipeline that reads them. Only what this
+    // publish sends counts: the publisher's drafts and deletions (everyone's when scope is 1).
+    const contractDeletions = await db.query.pendingDeletion.findMany({
+      where: draftScopeFilter(pendingDeletion.createdByUserId),
+      columns: { scriptId: true, screenId: true, screenScriptId: true },
+    })
+    const ids = (values: (string | null)[]) => values.filter((id): id is string => !!id)
+    const deleted = {
+      scriptIds: ids(contractDeletions.map((d) => d.scriptId)),
+      screenIds: ids(contractDeletions.map((d) => d.screenId)),
+    }
+    const screenScriptIds = ids(contractDeletions.map((d) => d.screenScriptId))
+    const contractScope = Array.from(new Set([...publishScope, ...deleted.scriptIds, ...screenScriptIds]))
+    if (contractScope.length) {
+      const screensOf = (returnDraftsIfExist: boolean) =>
+        scriptsQueries._getScreens({ scriptsIds: contractScope, returnDraftsIfExist, includePendingDeletion: true })
+      const [liveScreens, withDrafts] = await Promise.all([screensOf(false), screensOf(true)])
+      const publishedDrafts = withDrafts.data.filter((s) => s.isDraft && (!userId || s.draftCreatedByUserId === userId))
+      const nextScreens = screensAfterPublish(liveScreens.data, publishedDrafts, deleted)
+      const contractChanges = diffDataContracts(buildDataContract(liveScreens.data), buildDataContract(nextScreens))
+      const titles = new Map(nextScreens.concat(liveScreens.data).map((s) => [s.scriptId, s.scriptTitle]))
+      const dataContract = toDataContractWarning(contractChanges, (id) => titles.get(id))
+      // Stop before publishing so the publisher can cancel, discard or confirm (allowDataContractChanges).
+      // (Set on `results`: the finally block below returns it, overriding any other return value.)
+      if (dataContract && !allowDataContractChanges) {
+        results.success = false
+        results.errors = describeContractDiff(contractChanges, (id) => titles.get(id))
+        results.blockingDetails = { ...(results.blockingDetails || {}), dataContract }
+        return results
+      }
     }
 
     await runContentTransaction({ label: await describeWriter('a publish', publisherUserId) }, async (tx) => {

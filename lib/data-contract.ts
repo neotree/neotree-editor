@@ -141,6 +141,20 @@ export function buildDataContract(screens: ContractScreen[]): DataContract {
     return contract;
 }
 
+/**
+ * The screens devices will have after a publish: the published screens, less the deletions being
+ * published, with the drafts being published in their place.
+ */
+export function screensAfterPublish<T extends { screenId?: string | null; scriptId?: string | null }>(
+    published: T[],
+    drafts: T[],
+    deleted: { scriptIds: string[]; screenIds: string[] },
+): T[] {
+    const replaced = new Set([...drafts.map((s) => s.screenId), ...deleted.screenIds]);
+    const kept = published.filter((s) => !replaced.has(s.screenId) && !deleted.scriptIds.includes(`${s.scriptId}`));
+    return [...kept, ...drafts];
+}
+
 const show = (v: unknown) => (v === undefined || v === "" ? "none" : `${v}`);
 
 function ruleChanges(was: ContractEntry, now: ContractEntry) {
