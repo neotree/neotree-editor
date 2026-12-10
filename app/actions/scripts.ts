@@ -405,10 +405,14 @@ export async function revertScreenDraft({ screenId }: { screenId: string }): Pro
         const userId = session.user?.userId;
         if (!userId || !screenId) throw new Error("Nothing to undo");
 
-        const removed = await db
-            .delete(screensDrafts)
-            .where(and(eq(screensDrafts.screenId, screenId), eq(screensDrafts.createdByUserId, userId)))
-            .returning({ scriptId: screensDrafts.scriptId });
+        // Under the content-write lock, like every other write to drafts.
+        const label = await describeWriter("an undo of a screen's changes", userId);
+        const removed = await runContentTransaction({ label }, (tx) =>
+            tx
+                .delete(screensDrafts)
+                .where(and(eq(screensDrafts.screenId, screenId), eq(screensDrafts.createdByUserId, userId)))
+                .returning({ scriptId: screensDrafts.scriptId }),
+        );
         if (!removed.length) throw new Error("There are no draft changes of yours on this screen to undo");
 
         void recomputeScriptsConditionErrors(removed.map((r) => r.scriptId));
