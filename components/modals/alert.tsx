@@ -25,6 +25,8 @@ export function AlertModal() {
         buttonLabel, 
         close, 
         onClose, 
+        actionLabel,
+        onAction,
     } = useAlertModal();
 
     const closeModal = useCallback(() => {
@@ -37,9 +39,15 @@ export function AlertModal() {
             open={isOpen}
             onOpenChange={closeModal}
         >
-            <AlertDialogContent>
+            <AlertDialogContent className="max-h-[85%] overflow-y-auto sm:max-w-2xl">
                 <AlertDialogHeader>
-                    <AlertDialogTitle className={cn(!title && 'hidden')}>{title || ''}</AlertDialogTitle>
+                    <AlertDialogTitle
+                        className={cn(
+                            !title && 'hidden',
+                            variant === 'error' && 'text-red-600 dark:text-red-400',
+                            variant === 'warning' && 'text-amber-600 dark:text-amber-400',
+                        )}
+                    >{title || ''}</AlertDialogTitle>
                     <AlertDialogDescription className="hidden">{''}</AlertDialogDescription>
 
                     {!!message && (
@@ -51,6 +59,12 @@ export function AlertModal() {
                             {variant === 'error' && (
                                 <div className="flex justify-center">
                                     <FiAlertTriangle className="text-red-600 dark:text-red-400 min-w-12 min-h-12 w-12 h-12" />
+                                </div>
+                            )}
+
+                            {variant === 'warning' && (
+                                <div className="flex justify-center">
+                                    <FiAlertTriangle className="text-amber-500 dark:text-amber-400 min-w-12 min-h-12 w-12 h-12" />
                                 </div>
                             )}
 
@@ -71,7 +85,16 @@ export function AlertModal() {
                     )}
                 </AlertDialogHeader>
                 <AlertDialogFooter>
-                    <div className="flex justify-end">
+                    <div className="flex justify-end gap-x-2">
+                        {!!actionLabel && (
+                            <Button
+                                variant="destructive"
+                                onClick={() => {
+                                    close();
+                                    onAction?.();
+                                }}
+                            >{actionLabel}</Button>
+                        )}
                         <Button
                             onClick={closeModal}
                             variant="outline"
