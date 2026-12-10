@@ -2,7 +2,10 @@
  * Data contract: the shape of the data each script produces, i.e. what the
  * mobile app writes into a session and what the data pipeline reads.
  *
- *   { [scriptId]: { [dataKey]: { type, options?, required?, min?, max?, condition? } } }
+ *   { [scriptId]: { [dataKey]: { [screenId]: { type, options?, required?, min?, max?, condition? } } } }
+ *
+ * A key can sit on more than one screen of a script, so each screen keeps its own entry:
+ * the contract does not depend on screen order.
  *
  * The editor builds it from screens, the app and the pipeline test against it,
  * and diffing two contracts shows which edits change the data downstream.
@@ -16,7 +19,7 @@ export type ContractEntry = {
     max?: string;
     condition?: string;
 };
-export type DataContract = Record<string, Record<string, ContractEntry>>;
+export type DataContract = Record<string, Record<string, Record<string, ContractEntry>>>;
 
 export type ContractChange = {
     scriptId: string;
@@ -51,6 +54,7 @@ type ContractField = {
 };
 
 type ContractScreen = {
+    screenId?: string | null;
     scriptId: string | null;
     type: string;
     key?: string | null;
@@ -61,6 +65,14 @@ type ContractScreen = {
 };
 
 const clean = (s: unknown) => `${s ?? ""}`.trim();
+
+// Script ids, keys and screen ids come from user-edited screens: never use one that names an
+// Object property, so writing contract[a][b][c] can't reach Object.prototype.
+const UNSAFE_KEYS = ["__proto__", "constructor", "prototype"];
+const safeKey = (s: unknown) => {
+    const key = clean(s);
+    return UNSAFE_KEYS.includes(key) ? "" : key;
+};
 
 // Older rows store fields/items as a JSON string ("[]" or "[{...}]"): accept both.
 function list<T>(v: unknown): T[] {
@@ -91,27 +103,31 @@ function fieldOptions(field: ContractField) {
 }
 
 export function buildDataContract(screens: ContractScreen[]): DataContract {
-    // No prototype: keys come from user-edited screens, so a key like "__proto__" must stay a plain entry.
     const contract: DataContract = Object.create(null);
 
+    const add = (scriptId: string, key: string, screenId: string, value: ContractEntry) => {
+        if (!key) return;
+        const keys = (contract[scriptId] ||= Object.create(null));
+        const byScreen = (keys[key] ||= Object.create(null));
+        byScreen[screenId] = entry(value);
+    };
+
     for (const screen of screens) {
-        if (!screen.scriptId) continue;
-        const keys = (contract[screen.scriptId] ||= Object.create(null));
+        const scriptId = safeKey(screen.scriptId);
+        if (!scriptId) continue;
+        const screenId = safeKey(screen.screenId);
 
         // Select / checklist screens store one value per item: item.key, else item.id.
-        if (clean(screen.key)) {
-            keys[clean(screen.key)] = entry({
-                type: clean(screen.dataType) || screen.type,
-                options: list<{ id: string; key?: string }>(screen.items)
-                    .map((i) => clean(i.key || i.id))
-                    .filter(Boolean),
-                condition: clean(screen.condition),
-            });
-        }
+        add(scriptId, safeKey(screen.key), screenId, {
+            type: clean(screen.dataType) || screen.type,
+            options: list<{ id: string; key?: string }>(screen.items)
+                .map((i) => clean(i.key || i.id))
+                .filter(Boolean),
+            condition: clean(screen.condition),
+        });
 
         for (const field of list<ContractField>(screen.fields)) {
-            if (!clean(field.key)) continue;
-            keys[clean(field.key)] = entry({
+            add(scriptId, safeKey(field.key), screenId, {
                 type: clean(field.dataType) || field.type,
                 options: fieldOptions(field),
                 required: !field.optional,
@@ -145,41 +161,64 @@ export function diffDataContracts(before: DataContract, after: DataContract) {
     const breaking: ContractChange[] = [];
     const rules: ContractChange[] = [];
     const additive: ContractChange[] = [];
+    // A key on several screens can give the same change more than once: report it once.
+    const seen = new Set<string>();
+    const push = (into: ContractChange[], change: ContractChange) => {
+        const id = JSON.stringify(change);
+        if (seen.has(id)) return;
+        seen.add(id);
+        into.push(change);
+    };
 
     for (const [scriptId, beforeKeys] of Object.entries(before)) {
         const afterKeys = after[scriptId];
         if (!afterKeys) {
-            breaking.push({ scriptId, kind: "script_removed" });
+            push(breaking, { scriptId, kind: "script_removed" });
             continue;
         }
 
-        for (const [key, was] of Object.entries(beforeKeys)) {
-            const now = afterKeys[key];
-            if (!now) {
-                breaking.push({ scriptId, key, kind: "key_removed" });
+        for (const [key, wasByScreen] of Object.entries(beforeKeys)) {
+            const nowByScreen = afterKeys[key];
+            if (!nowByScreen) {
+                push(breaking, { scriptId, key, kind: "key_removed" });
                 continue;
             }
-            if (now.type !== was.type)
-                breaking.push({ scriptId, key, kind: "type_changed", detail: `${was.type} → ${now.type}` });
 
-            const removed = (was.options || []).filter((o) => !now.options?.includes(o));
-            const added = (now.options || []).filter((o) => !was.options?.includes(o));
-            if (removed.length) breaking.push({ scriptId, key, kind: "option_removed", detail: removed.join(", ") });
-            if (added.length) additive.push({ scriptId, key, kind: "option_added", detail: added.join(", ") });
+            for (const [was, now] of matchingEntries(wasByScreen, nowByScreen)) {
+                if (now.type !== was.type)
+                    push(breaking, { scriptId, key, kind: "type_changed", detail: `${was.type} → ${now.type}` });
 
-            const changedRules = ruleChanges(was, now);
-            if (changedRules.length)
-                rules.push({ scriptId, key, kind: "rule_changed", detail: changedRules.join(", ") });
+                const removed = (was.options || []).filter((o) => !now.options?.includes(o));
+                const added = (now.options || []).filter((o) => !was.options?.includes(o));
+                if (removed.length)
+                    push(breaking, { scriptId, key, kind: "option_removed", detail: removed.join(", ") });
+                if (added.length) push(additive, { scriptId, key, kind: "option_added", detail: added.join(", ") });
+
+                const changedRules = ruleChanges(was, now);
+                if (changedRules.length)
+                    push(rules, { scriptId, key, kind: "rule_changed", detail: changedRules.join(", ") });
+            }
         }
     }
 
     for (const [scriptId, afterKeys] of Object.entries(after)) {
         for (const key of Object.keys(afterKeys)) {
-            if (!before[scriptId]?.[key]) additive.push({ scriptId, key, kind: "key_added" });
+            if (!before[scriptId]?.[key]) push(additive, { scriptId, key, kind: "key_added" });
         }
     }
 
     return { breaking, rules, additive };
+}
+
+/**
+ * Pairs a key's entries before and after by screen. When the key moved to other screens
+ * (no screen in common), compares the first entry of each side, by screen id.
+ */
+function matchingEntries(was: Record<string, ContractEntry>, now: Record<string, ContractEntry>) {
+    const common = Object.keys(was).filter((screenId) => now[screenId]);
+    if (common.length) return common.map((screenId) => [was[screenId], now[screenId]] as const);
+    const first = (byScreen: Record<string, ContractEntry>) => byScreen[Object.keys(byScreen).sort()[0]];
+    return [[first(was), first(now)] as const];
 }
 
 /** What the editor needs to show a data-change warning: the changes and their script titles. */

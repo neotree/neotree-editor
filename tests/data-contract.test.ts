@@ -9,6 +9,7 @@ import {
 
 const screens = [
     {
+        screenId: "f1",
         scriptId: "s1",
         type: "form",
         fields: [
@@ -19,8 +20,16 @@ const screens = [
             { key: "", type: "text" },
         ],
     },
-    { scriptId: "s1", type: "single_select", key: "Outcome", dataType: "id", items: [{ id: "DC" }, { id: "NND" }] },
     {
+        screenId: "o1",
+        scriptId: "s1",
+        type: "single_select",
+        key: "Outcome",
+        dataType: "id",
+        items: [{ id: "DC" }, { id: "NND" }],
+    },
+    {
+        screenId: "c1",
         scriptId: "s1",
         type: "checklist",
         key: "Signs",
@@ -37,15 +46,15 @@ const before = buildDataContract(screens);
 // The contract has no prototype, so compare a plain copy.
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 
-// Build: every data key with its type, options and collection rules; nothing for blank keys or orphans.
+// Build: every data key, per screen, with its type, options and collection rules; nothing for blank keys or orphans.
 assert.deepStrictEqual(plain(before), {
     s1: {
-        Weight: { type: "number", required: true, min: "0.3", max: "7" },
-        Sex: { type: "dropdown", options: ["M", "F"], required: true },
-        Mode: { type: "dropdown", options: ["SVD", "CS"], required: false },
-        Temp: { type: "number", required: true, condition: "$Fever = true" },
-        Outcome: { type: "id", options: ["DC", "NND"] },
-        Signs: { type: "checklist", options: ["Fever", "Cough"] },
+        Weight: { f1: { type: "number", required: true, min: "0.3", max: "7" } },
+        Sex: { f1: { type: "dropdown", options: ["M", "F"], required: true } },
+        Mode: { f1: { type: "dropdown", options: ["SVD", "CS"], required: false } },
+        Temp: { f1: { type: "number", required: true, condition: "$Fever = true" } },
+        Outcome: { o1: { type: "id", options: ["DC", "NND"] } },
+        Signs: { c1: { type: "checklist", options: ["Fever", "Cough"] } },
     },
 });
 
@@ -55,6 +64,7 @@ assert.deepStrictEqual(diffDataContracts(before, before), { breaking: [], rules:
 // Breaking, rule and additive changes are told apart.
 const after = buildDataContract([
     {
+        screenId: "f1",
         scriptId: "s1",
         type: "form",
         fields: [
@@ -65,7 +75,14 @@ const after = buildDataContract([
             { key: "Apgar", type: "number" }, // key added
         ],
     },
-    { scriptId: "s1", type: "single_select", key: "Outcome", dataType: "id", items: [{ id: "DC" }, { id: "NND" }] },
+    {
+        screenId: "o1",
+        scriptId: "s1",
+        type: "single_select",
+        key: "Outcome",
+        dataType: "id",
+        items: [{ id: "DC" }, { id: "NND" }],
+    },
     // Signs screen removed → key removed
 ]);
 
@@ -133,9 +150,9 @@ assert.deepStrictEqual(
     ),
     {
         s2: {
-            Heart: { type: "single_select", options: ["N", "S"] },
-            Age: { type: "number", required: true },
-            Yes: { type: "yesno" },
+            Heart: { "": { type: "single_select", options: ["N", "S"] } },
+            Age: { "": { type: "number", required: true } },
+            Yes: { "": { type: "yesno" } },
         },
     },
 );
@@ -155,21 +172,61 @@ assert.deepStrictEqual(
 );
 console.log("data-contract text-length tests passed");
 
-// Keys come from user-edited screens: "__proto__" or "constructor" must stay plain entries, not touch Object.prototype.
+// Script ids, keys and screen ids come from user-edited screens: names of Object properties are
+// left out, so nothing can reach Object.prototype.
 const unsafe = buildDataContract([
+    { screenId: "u1", scriptId: "__proto__", type: "form", fields: [{ key: "Polluted", type: "text" }] },
     {
-        scriptId: "__proto__",
+        screenId: "constructor",
+        scriptId: "s4",
         type: "form",
         fields: [
             { key: "__proto__", type: "text" },
-            { key: "constructor", type: "text" },
+            { key: "prototype", type: "text" },
+            { key: "Safe", type: "text" },
         ],
     },
 ]);
+assert.strictEqual(({} as Record<string, unknown>).Polluted, undefined);
 assert.strictEqual(({} as Record<string, unknown>).type, undefined);
-assert.deepStrictEqual(plain(unsafe["__proto__"]["__proto__"]), { type: "text", required: true });
-assert.deepStrictEqual(Object.keys(unsafe["__proto__"]), ["__proto__", "constructor"]);
-assert.deepStrictEqual(diffDataContracts(unsafe, buildDataContract([])).breaking, [
-    { scriptId: "__proto__", kind: "script_removed" },
-]);
+assert.deepStrictEqual(plain(unsafe), { s4: { Safe: { "": { type: "text", required: true } } } });
 console.log("data-contract prototype-safety tests passed");
+
+// A key on more than one screen keeps an entry per screen, so moving screens changes nothing.
+const resus = (screenId: string, type: string, items: string[]) => ({
+    screenId,
+    scriptId: "s5",
+    type,
+    key: "RESUSTYPE",
+    items: items.map((id) => ({ id })),
+});
+const a = resus("a", "multi_select", ["suc", "bmv"]);
+const b = resus("b", "single_select", ["bmv"]);
+const none = { breaking: [], rules: [], additive: [] };
+assert.deepStrictEqual(diffDataContracts(buildDataContract([a, b]), buildDataContract([b, a])), none);
+
+// A change on one of those screens is still found, once.
+assert.deepStrictEqual(
+    diffDataContracts(buildDataContract([a, b]), buildDataContract([b, resus("a", "multi_select", ["bmv"])])).breaking,
+    [{ scriptId: "s5", key: "RESUSTYPE", kind: "option_removed", detail: "suc" }],
+);
+
+// Removing one screen while the key stays on another is not a removed key.
+assert.deepStrictEqual(diffDataContracts(buildDataContract([a, b]), buildDataContract([b])), none);
+
+// A key moved to a new screen is compared with where it was.
+assert.deepStrictEqual(
+    diffDataContracts(buildDataContract([a]), buildDataContract([resus("c", "single_select", ["suc", "bmv"])]))
+        .breaking,
+    [{ scriptId: "s5", key: "RESUSTYPE", kind: "type_changed", detail: "multi_select → single_select" }],
+);
+
+// The same change on two screens is reported once.
+assert.deepStrictEqual(
+    diffDataContracts(
+        buildDataContract([a, resus("b", "multi_select", ["suc", "bmv"])]),
+        buildDataContract([resus("a", "multi_select", ["bmv"]), resus("b", "multi_select", ["bmv"])]),
+    ).breaking,
+    [{ scriptId: "s5", key: "RESUSTYPE", kind: "option_removed", detail: "suc" }],
+);
+console.log("data-contract screen-order tests passed");
