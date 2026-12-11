@@ -272,29 +272,46 @@ function sheetName(name: string, used: Set<string>) {
 }
 
 /**
- * Lays out the worksheets for a metadata export of one or more scripts, in the
- * same order the single-script export uses: every script's screens sheet,
- * followed by every script's diagnoses sheet, then every script's problems sheet.
+ * Groups scripts by site (hospital) so a batch export keeps each site's scripts
+ * together. Sites appear in the order of their first script, scripts keep their
+ * existing order within a site, and scripts without a site come last.
+ */
+export function orderScriptsMetadataBySite<T extends Pick<ScriptMetadata, "hospitalName">>(data: T[]): T[] {
+    const groups = new Map<string, T[]>();
+    const withoutSite: T[] = [];
+
+    data.forEach((script) => {
+        // Hospital names are unique as stored, so the exact name identifies the site.
+        const site = script.hospitalName || "";
+        if (!site) {
+            withoutSite.push(script);
+            return;
+        }
+        if (!groups.has(site)) groups.set(site, []);
+        groups.get(site)!.push(script);
+    });
+
+    return [...Array.from(groups.values()).flat(), ...withoutSite];
+}
+
+/**
+ * Lays out the worksheets for a metadata export of one or more scripts. Scripts
+ * are grouped by site, and each script's sheets stay together in the order the
+ * single-script export uses: screens, then diagnoses, then problems.
  */
 export function buildScriptsMetadataWorkbookSheets(data: ScriptMetadata[]): MetadataWorkbookSheet[] {
     const used = new Set<string>();
     const sheets: MetadataWorkbookSheet[] = [];
 
-    data.forEach((script) => {
+    orderScriptsMetadataBySite(data).forEach((script) => {
         sheets.push({
             name: sheetName(`Screens - ${script.title || ""}`, used),
             rows: buildScriptScreenMetadataRows(script),
         });
-    });
-
-    data.forEach((script) => {
         sheets.push({
             name: sheetName(`Diagnoses - ${script.title || ""}`, used),
             rows: buildScriptDiagnosisMetadataRows(script),
         });
-    });
-
-    data.forEach((script) => {
         sheets.push({
             name: sheetName(`Problems - ${script.title || ""}`, used),
             rows: buildScriptProblemMetadataRows(script),

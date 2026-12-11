@@ -1,6 +1,6 @@
 import assert from "assert";
 
-import { buildScriptScreenMetadataRows, buildScriptsMetadataWorkbookSheets } from "../lib/scripts/metadata-export";
+import { buildScriptScreenMetadataRows, buildScriptsMetadataWorkbookSheets, orderScriptsMetadataBySite } from "../lib/scripts/metadata-export";
 
 const script = {
     scriptId: "script-1",
@@ -80,16 +80,70 @@ assert.deepEqual(
     names,
     [
         "Screens - Neonatal admission   ",
-        "Screens - Neonatal admissio (2)",
-        "Screens - Discharge",
         "Diagnoses - Neonatal admission ",
-        "Diagnoses - Neonatal admiss (2)",
-        "Diagnoses - Discharge",
         "Problems - Neonatal admission  ",
+        "Screens - Neonatal admissio (2)",
+        "Diagnoses - Neonatal admiss (2)",
         "Problems - Neonatal admissi (2)",
+        "Screens - Discharge",
+        "Diagnoses - Discharge",
         "Problems - Discharge",
     ],
-    "batch exports keep the per-script sheet order and only adjust names the xlsx writer would reject",
+    "batch exports keep each script's sheets together and only adjust names the xlsx writer would reject",
+);
+
+// Scripts from different sites, interleaved in the scripts list order.
+const mixedSites = [
+    { ...script, scriptId: "smch-adm", title: "SMCH Admission", hospitalName: "SMCH" },
+    { ...script, scriptId: "paeds-adm", title: "Paeds Admission", hospitalName: "Paeds" },
+    { ...script, scriptId: "no-site", title: "Unassigned", hospitalName: "" },
+    { ...script, scriptId: "smch-dis", title: "SMCH Discharge", hospitalName: "SMCH" },
+    { ...script, scriptId: "paeds-dis", title: "Paeds Discharge", hospitalName: "Paeds" },
+];
+
+assert.deepEqual(
+    orderScriptsMetadataBySite(mixedSites).map((s) => s.scriptId),
+    ["smch-adm", "smch-dis", "paeds-adm", "paeds-dis", "no-site"],
+    "scripts are grouped by site in first-seen order, keeping list order within a site, with no-site scripts last",
+);
+
+assert.deepEqual(
+    buildScriptsMetadataWorkbookSheets(mixedSites).map((sheet) => sheet.name),
+    [
+        "Screens - SMCH Admission",
+        "Diagnoses - SMCH Admission",
+        "Problems - SMCH Admission",
+        "Screens - SMCH Discharge",
+        "Diagnoses - SMCH Discharge",
+        "Problems - SMCH Discharge",
+        "Screens - Paeds Admission",
+        "Diagnoses - Paeds Admission",
+        "Problems - Paeds Admission",
+        "Screens - Paeds Discharge",
+        "Diagnoses - Paeds Discharge",
+        "Problems - Paeds Discharge",
+        "Screens - Unassigned",
+        "Diagnoses - Unassigned",
+        "Problems - Unassigned",
+    ],
+    "each site's sheets stay together in the workbook",
+);
+
+assert.deepEqual(
+    orderScriptsMetadataBySite(orderScriptsMetadataBySite(mixedSites)).map((s) => s.scriptId),
+    ["smch-adm", "smch-dis", "paeds-adm", "paeds-dis", "no-site"],
+    "ordering by site is stable when applied twice",
+);
+assert.equal(mixedSites[1].scriptId, "paeds-adm", "ordering does not mutate the input");
+
+assert.deepEqual(
+    orderScriptsMetadataBySite([
+        { scriptId: "a", hospitalName: "SMCH" },
+        { scriptId: "b", hospitalName: "smch" },
+        { scriptId: "c", hospitalName: "SMCH" },
+    ]).map((s) => s.scriptId),
+    ["a", "c", "b"],
+    "sites are matched on the exact hospital name, which is unique as stored",
 );
 
 console.log("script metadata export tests passed");
