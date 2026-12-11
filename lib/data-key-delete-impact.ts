@@ -28,19 +28,25 @@ type NuidSearchScriptData = {
 };
 
 /**
- * Impact of unlinking child keys from a parent data key. Unlike full delete
- * impact, only usages OWNED by the parent count: screen items on screens bound
- * to the parent, and field items on fields bound to the parent. Usages of the
- * child anywhere else are untouched by an unlink, so they are not reported.
+ * Impact of unlinking (or replacing) child keys of a parent data key. Unlike full
+ * delete impact, only usages OWNED by the parent count: screen items on screens
+ * bound to the parent, field items on fields bound to the parent, and symptoms of
+ * diagnoses and problems keyed by the parent — exactly what an unlink rewrites
+ * (_deleteReferencedDataKeyOptions with a parent scope). Usages of the child
+ * anywhere else are untouched by an unlink, so they are not reported.
  */
 export function buildDataKeyOptionUnlinkImpact({
     dataKeys,
     screens,
+    diagnoses = [],
+    problems = [],
     parentUniqueKey,
     childUniqueKeys,
 }: {
     dataKeys: DataKey[];
     screens: ScreenData[];
+    diagnoses?: DiagnosisData[];
+    problems?: ProblemData[];
     parentUniqueKey: string;
     childUniqueKeys: string[];
 }): DataKeyDeleteImpactItem[] {
@@ -124,6 +130,35 @@ export function buildDataKeyOptionUnlinkImpact({
                     label: `${fieldLabel} > ${item.label || item.value || `option ${fieldItemIndex + 1}`}`,
                     href: `${fieldHref}&fieldItem=${item.itemId || fieldItemIndex}`,
                 });
+            });
+        });
+    });
+
+    diagnoses.forEach((diagnosis) => {
+        if (!isOwnedByParent(diagnosis.keyId)) return;
+        const diagnosisHref = `/script/${diagnosis.scriptId}/diagnosis/${diagnosis.diagnosisId}`;
+        const diagnosisLabel = diagnosis.name || diagnosis.key || 'diagnosis';
+        (diagnosis.symptoms || []).forEach((symptom, symptomIndex) => {
+            addOwnedUsage({
+                scriptId: diagnosis.scriptId,
+                scriptTitle: diagnosis.scriptTitle,
+                keyId: symptom.keyId,
+                label: `${diagnosisLabel} > ${symptom.name || symptom.key || `symptom ${symptomIndex + 1}`}`,
+                href: `${diagnosisHref}?symptom=${symptom.symptomId || symptomIndex}`,
+            });
+        });
+    });
+
+    problems.forEach((problem) => {
+        if (!isOwnedByParent(problem.keyId)) return;
+        const problemLabel = problem.name || problem.key || 'problem';
+        (problem.symptoms || []).forEach((symptom, symptomIndex) => {
+            addOwnedUsage({
+                scriptId: problem.scriptId,
+                scriptTitle: problem.scriptTitle,
+                keyId: symptom.keyId,
+                label: `${problemLabel} > ${symptom.name || symptom.key || `symptom ${symptomIndex + 1}`}`,
+                href: `/script/${problem.scriptId}/problem/${problem.problemId}`,
             });
         });
     });

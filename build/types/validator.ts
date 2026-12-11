@@ -785,6 +785,15 @@ type RouteHandlerConfig<Route extends AppRouteHandlerRoutes = AppRouteHandlerRou
   type __Unused = __Check
 }
 
+// Validate ../../app/api/data-contract/route.ts
+{
+  type __IsExpected<Specific extends RouteHandlerConfig<"/api/data-contract">> = Specific
+  const handler = {} as typeof import("../../app/api/data-contract/route.js")
+  type __Check = __IsExpected<typeof handler>
+  // @ts-ignore
+  type __Unused = __Check
+}
+
 // Validate ../../app/api/data-keys/delete-impact/route.ts
 {
   type __IsExpected<Specific extends RouteHandlerConfig<"/api/data-keys/delete-impact">> = Specific
