@@ -23,7 +23,7 @@ import { Pagination } from "@/types";
 import { recordPendingDeletionChange } from "@/lib/change-tracker";
 import { pendingChangesAPI } from "@/lib/indexed-db";
 import { useAppContext } from "@/contexts/app";
-import { buildDataKeyParentIndex } from "@/lib/data-key-children";
+import { buildDataKeyParentIndex, isStandaloneOptionKey } from "@/lib/data-key-children";
 import { matchesDataKeySearch } from "@/lib/data-keys-search";
 import { SocketEventsListener } from "@/components/socket-events-listener";
 import { DataKeySaveProgress } from "@/components/data-key-save-progress";
@@ -332,6 +332,9 @@ export function DataKeysCtxProvider({
                 filtered = filtered.filter(dataKey => (
                     !!dataKey?.uniqueKey && !!(parentIndex.get(dataKey.uniqueKey) || []).length
                 ));
+            } else if (filter === 'standaloneOptions') {
+                const parentIndex = buildDataKeyParentIndex(allDataKeys);
+                filtered = filtered.filter(dataKey => isStandaloneOptionKey(dataKey, parentIndex));
             } else {
                 filtered = filtered.filter(dataKey => dataKey?.dataType === filter);
             }
