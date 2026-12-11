@@ -110,6 +110,7 @@ export function DataKeysTableHeader() {
                                         <SelectLabel>Links</SelectLabel>
                                         <SelectItem value="parentKeys">Parent keys</SelectItem>
                                         <SelectItem value="childKeys">Child keys</SelectItem>
+                                        <SelectItem value="standaloneOptions">Standalone options</SelectItem>
                                     </SelectGroup>
 
                                     <SelectSeparator />

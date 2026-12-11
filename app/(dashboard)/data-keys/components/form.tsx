@@ -562,7 +562,7 @@ function Form({
             if (usage.kind === 'screen_item') return 'item';
             if (usage.kind === 'screen_field_item') return 'field item';
             if (usage.kind === 'diagnosis') return 'diagnosis';
-            if (usage.kind === 'diagnosis_symptom') return 'symptom';
+            if (usage.kind === 'diagnosis_symptom' || usage.kind === 'problem_symptom') return 'symptom';
             if (usage.kind === 'problem') return 'problem';
             if (usage.kind === 'script_nuid_search_field') return 'NUID search field';
             return 'open';

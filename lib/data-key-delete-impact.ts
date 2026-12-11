@@ -368,12 +368,26 @@ export function buildDataKeysDeleteImpact({
     });
 
     problems.forEach((problem) => {
+        const problemHref = `/script/${problem.scriptId}/problem/${problem.problemId}`;
+        const problemLabel = problem.name || problem.key || 'problem';
+
         addScriptUsage({
             scriptId: problem.scriptId,
             scriptTitle: problem.scriptTitle,
             keyId: problem.keyId,
-            label: problem.name || problem.key || 'problem',
-            href: `/script/${problem.scriptId}/problem/${problem.problemId}`,
+            label: problemLabel,
+            href: problemHref,
+        });
+
+        // Symptoms are usually option keys: a delete or replace rewrites them too.
+        (problem.symptoms || []).forEach((symptom, symptomIndex) => {
+            addScriptUsage({
+                scriptId: problem.scriptId,
+                scriptTitle: problem.scriptTitle,
+                keyId: symptom.keyId,
+                label: `${problemLabel} > ${symptom.name || symptom.key || `symptom ${symptomIndex + 1}`}`,
+                href: problemHref,
+            });
         });
     });
 
