@@ -125,6 +125,8 @@ async function _saveScriptsNow({ data, broadcastAction, syncSilently, userId, dr
                             scriptId: published?.scriptId,
                             draftOrigin,
                             createdByUserId: userId,
+                            createdAt: new Date(),
+                            updatedAt: new Date(),
                         });
 
                         info.query = q.toSQL();
