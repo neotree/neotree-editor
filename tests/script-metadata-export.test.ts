@@ -146,4 +146,41 @@ assert.deepEqual(
     "sites are matched on the exact hospital name, which is unique as stored",
 );
 
+// Excel (and the xlsx writer) treat sheet names as equal ignoring case, and
+// reject names that end with an apostrophe or exceed 31 characters.
+const assertWritableSheetNames = (sheetNames: string[], message: string) => {
+    const lower = sheetNames.map((n) => n.toLowerCase());
+    assert.equal(new Set(lower).size, sheetNames.length, `${message}: names are unique ignoring case`);
+    sheetNames.forEach((n) => {
+        assert.ok(n.length > 0 && n.length <= 31, `${message}: "${n}" is 1-31 characters`);
+        assert.ok(!/[[\]/\\:*?]/.test(n), `${message}: "${n}" has no illegal characters`);
+        assert.ok(!n.startsWith("'") && !n.endsWith("'"), `${message}: "${n}" does not start or end with an apostrophe`);
+    });
+};
+
+const caseOnlyNames = buildScriptsMetadataWorkbookSheets([
+    { ...script, scriptId: "lower", title: "test", hospitalName: "" },
+    { ...script, scriptId: "upper", title: "Test", hospitalName: "" },
+    { ...script, scriptId: "lower-2", title: "test", hospitalName: "" },
+]).map((sheet) => sheet.name);
+
+assert.deepEqual(
+    caseOnlyNames.filter((n) => n.startsWith("Screens")),
+    ["Screens - test", "Screens - Test (2)", "Screens - test (3)"],
+    "titles that differ only in case get distinct sheet names",
+);
+assertWritableSheetNames(caseOnlyNames, "case-only title differences");
+
+const apostropheNames = buildScriptsMetadataWorkbookSheets([
+    // "Diagnoses - " + 19 characters puts the apostrophe at the 31 character cut.
+    { ...script, scriptId: "apos-1", title: "Children's Ward Ad' extra", hospitalName: "" },
+    { ...script, scriptId: "apos-2", title: "Quote '", hospitalName: "" },
+]).map((sheet) => sheet.name);
+
+assert.ok(apostropheNames.includes("Diagnoses - Children's Ward Ad"), "a trailing apostrophe left by truncation is dropped");
+assert.ok(apostropheNames.includes("Screens - Quote "), "a title ending in an apostrophe is written without it");
+assertWritableSheetNames(apostropheNames, "titles with apostrophes");
+assertWritableSheetNames(names, "long duplicate titles");
+assertWritableSheetNames(buildScriptsMetadataWorkbookSheets(mixedSites).map((s) => s.name), "mixed sites");
+
 console.log("script metadata export tests passed");
