@@ -1,7 +1,7 @@
 'use client';
 
 import type { GetScriptsMetadataResponse } from "@/databases/queries/scripts";
-import { buildScriptsMetadataWorkbookSheets } from "@/lib/scripts/metadata-export";
+import { buildScriptsMetadataWorkbookSheets, orderScriptsMetadataBySite } from "@/lib/scripts/metadata-export";
 import { downloadExcel } from "@/lib/excel-export";
 
 type ScriptsMetadata = GetScriptsMetadataResponse['data'];
@@ -11,8 +11,9 @@ export function downloadScriptsMetadataExcel(data: ScriptsMetadata, filename = '
 }
 
 export function downloadScriptsMetadataJSON(data: ScriptsMetadata, filename = 'metadata.json') {
+    // Scripts are grouped by site to match the Excel export's sheet order.
     // A Blob avoids the URL length limits a data: URI hits when many scripts are exported.
-    const blob = new Blob([JSON.stringify(data, null, 4)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(orderScriptsMetadataBySite(data), null, 4)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
 
     const link = document.createElement('a');
