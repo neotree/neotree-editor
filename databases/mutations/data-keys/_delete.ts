@@ -43,6 +43,13 @@ export type DeleteDataKeysParams = {
      * is in `scriptRemovals`). Unselected scripts are never touched.
      */
     scriptsOnly?: Record<string, string[]>;
+    /**
+     * Replace each key with its replacement in EVERY script that uses it now, keeping the keys in the
+     * library (Replace on a standalone option). The scripts come from the usage computed here, never
+     * from the client, so a script that started using the key after the dialog opened is included.
+     * Every key needs a replacement; nothing is removed.
+     */
+    replaceEverywhere?: boolean;
     /** Run everything, report what would change, then roll back. */
     dryRun?: boolean;
 };
@@ -254,9 +261,12 @@ export async function _deleteAllDataKeysDrafts(opts?: {
 }
 
 export async function _deleteDataKeys(
-    { dataKeysIds: dataKeysIdsParam, broadcastAction, userId, replacements = {}, allowMissingReplacements, scriptRemovals = {}, scriptsOnly, dryRun, }: DeleteDataKeysParams,
+    { dataKeysIds: dataKeysIdsParam, broadcastAction, userId, replacements = {}, allowMissingReplacements, scriptRemovals: scriptRemovalsParam = {}, scriptsOnly: scriptsOnlyParam, replaceEverywhere, dryRun, }: DeleteDataKeysParams,
 ) {
     const response: DeleteDataKeysResponse = { success: false, };
+    // Replace everywhere works out its scripts from the usage below, never from the request.
+    let scriptsOnly = replaceEverywhere ? {} as Record<string, string[]> : scriptsOnlyParam;
+    const scriptRemovals = replaceEverywhere ? {} as Record<string, string[]> : scriptRemovalsParam;
 
     try {
         // nobody could see, publish or discard a draft without an owner
@@ -312,6 +322,12 @@ export async function _deleteDataKeys(
                 dataKeysIds,
             });
 
+            if (replaceEverywhere) {
+                const missing = targets.find((target) => !replacements?.[target.uuid]);
+                if (missing) throw new Error(`Choose a replacement for "${getDataKeyTitle(missing)}".`);
+                scriptsOnly = Object.fromEntries(impact.map((item) => [item.dataKeyId, item.scripts.map((script) => script.scriptId)]));
+            }
+
             const byUniqueKey = new Map(dataKeysRes.data.map((dataKey) => [dataKey.uniqueKey, dataKey]));
             const byId = new Map(dataKeysRes.data.map((dataKey) => [dataKey.uuid, dataKey]));
             const scriptTitles = new Map<string, string>();
@@ -331,6 +347,9 @@ export async function _deleteDataKeys(
             };
 
             if (scriptsOnly) {
+                if (replaceEverywhere && !Object.values(scriptsOnly).some((scriptIds) => scriptIds.length)) {
+                    throw new Error('Nothing to replace: no script uses this data key any more.');
+                }
                 const plan = resolveScriptsOnlyPlan({
                     impact,
                     replacements,
@@ -347,6 +366,15 @@ export async function _deleteDataKeys(
                 const selectedReplacements = Object.fromEntries(Object.entries(replacements)
                     .filter(([targetId]) => selectedTargets.some((target) => target.uuid === targetId)));
                 const selectedScriptIds = uniqueValues(Object.values(plan.stripScriptIdsByUniqueKey).flat());
+                // Every script using every changed key, each replaced, none removed: the key was
+                // replaced everywhere (Replace on a standalone option), not script by script.
+                const replacedEverywhere = selectedTargets.length > 0 && selectedTargets.every((target) => {
+                    if (!selectedReplacements[target.uuid]) return false;
+                    const used = impact.find((item) => item.dataKeyId === target.uuid)?.scripts.map((script) => script.scriptId) || [];
+                    const chosen = new Set(scriptsOnly?.[target.uuid] || []);
+                    const removed = new Set(scriptRemovals?.[target.uuid] || []);
+                    return used.every((scriptId) => chosen.has(scriptId) && !removed.has(scriptId));
+                });
 
                 const outcome = await runRecordedDataKeyOperation({
                     ...operationParams,
@@ -379,7 +407,9 @@ export async function _deleteDataKeys(
                     },
                     record: () => ({
                         kind: 'scripts',
-                        title: `${Object.keys(selectedReplacements).length ? 'Replace or remove' : 'Remove'} ${subject} in selected scripts`,
+                        title: replacedEverywhere
+                            ? `Replace ${subject} in every script`
+                            : `${Object.keys(selectedReplacements).length ? 'Replace or remove' : 'Remove'} ${subject} in selected scripts`,
                         scope: 'scripts',
                         subjectUniqueKey: selectedTargets[0]?.uniqueKey || '',
                         subjectName: titleOf(selectedTargets[0]),

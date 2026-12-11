@@ -149,6 +149,8 @@ export type tDataKeysCtx = {
             scriptRemovals?: Record<string, string[]>;
             /** Selected scripts only — the keys stay in the library. */
             scriptsOnly?: Record<string, string[]>;
+            /** Replace in every script using the key (worked out by the server); the keys stay in the library. */
+            replaceEverywhere?: boolean;
         },
     ) => Promise<boolean>;
     /** Applies a merge; resolves to the recorded merge id, or null when it failed (the error is shown). */
@@ -495,6 +497,7 @@ export function DataKeysCtxProvider({
                     allowMissingReplacements: opts?.allowMissingReplacements,
                     scriptRemovals: opts?.scriptRemovals,
                     scriptsOnly: opts?.scriptsOnly,
+                    replaceEverywhere: opts?.replaceEverywhere,
                 } satisfies DeleteDataKeysParams,
             });
 
@@ -503,7 +506,7 @@ export function DataKeysCtxProvider({
             if (res.errors?.length) throw new Error(res.errors[0]);
 
             // Scripts-only changes keep the keys, so nothing is queued for deletion.
-            if (!opts?.scriptsOnly) await recordDeletionPendingChanges(keysToDelete);
+            if (!opts?.scriptsOnly && !opts?.replaceEverywhere) await recordDeletionPendingChanges(keysToDelete);
 
             setSelected([]);
 
@@ -519,7 +522,9 @@ export function DataKeysCtxProvider({
 
             alert({
                 title: 'Success',
-                message: opts?.scriptsOnly
+                message: opts?.replaceEverywhere
+                    ? 'Replaced in every script. The data key remains in the library.'
+                    : opts?.scriptsOnly
                     ? 'Selected scripts updated. The data keys remain in the library.'
                     : (replacements && Object.keys(replacements).length
                         ? 'Data key replacements saved and deletion queued successfully!'
