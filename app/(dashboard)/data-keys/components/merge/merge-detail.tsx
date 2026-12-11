@@ -174,7 +174,7 @@ export function MergeDetail({
                 </section>
                 ) : (
                     <section className="space-y-3">
-                        <SectionTitle title={kind === 'unlink' ? `Options unlinked from “${merge.survivorName}”` : 'Data keys'} />
+                        <SectionTitle title={kind === 'unlink' ? `Options unlinked or replaced in “${merge.survivorName}”` : 'Data keys'} />
                         <ul className="divide-y divide-border rounded-md border border-border">
                             {kind === 'unlink'
                                 ? (request.deletedUniqueKeys || []).map((uniqueKey: string) => {
@@ -186,7 +186,7 @@ export function MergeDetail({
                                             <span className="text-muted-foreground">
                                                 {replacement
                                                     ? <>replaced by <span className="text-foreground">{describeKey((request.unlinkedKeys || []).find((key: { uniqueKey: string }) => key.uniqueKey === replacement)) || nameOf(replacement)}</span></>
-                                                    : 'removed from the linked screens'}
+                                                    : 'unlinked and removed from the linked questions'}
                                             </span>
                                         </li>
                                     );
