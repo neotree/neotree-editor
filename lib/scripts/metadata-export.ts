@@ -254,20 +254,23 @@ const SHEET_NAME_MAX_LENGTH = 31;
  * Sheet names are `<prefix><script title>` cut to Excel's 31 character limit,
  * exactly as the single-script export has always named them. Names are only
  * altered when the xlsx writer would otherwise throw: characters Excel rejects
- * (: \\ / ? * [ ]) become spaces, and a name already taken in the workbook
- * (e.g. two long titles truncated to the same text) gets a " (2)" style suffix.
+ * (: \\ / ? * [ ]) become spaces, trailing apostrophes are dropped, and a name
+ * already taken in the workbook gets a " (2)" style suffix. Excel compares
+ * sheet names ignoring case, so "Screens - test" and "Screens - Test" count as
+ * the same name (e.g. two scripts titled "test" and "Test").
  */
 function sheetName(name: string, used: Set<string>) {
-    const base = name.replace(/[:\\/?*[\]]/g, " ").substring(0, SHEET_NAME_MAX_LENGTH);
+    const fit = (text: string) => text.substring(0, SHEET_NAME_MAX_LENGTH).replace(/'+$/, "");
+    const base = fit(name.replace(/[:\\/?*[\]]/g, " "));
 
     let candidate = base;
     let counter = 2;
-    while (used.has(candidate)) {
+    while (used.has(candidate.toLowerCase())) {
         const suffix = ` (${counter++})`;
-        candidate = `${base.substring(0, SHEET_NAME_MAX_LENGTH - suffix.length)}${suffix}`;
+        candidate = `${fit(base.substring(0, SHEET_NAME_MAX_LENGTH - suffix.length))}${suffix}`;
     }
 
-    used.add(candidate);
+    used.add(candidate.toLowerCase());
     return candidate;
 }
 
