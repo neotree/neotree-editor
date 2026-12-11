@@ -293,6 +293,8 @@ function Form({
       value: item?.value || "",
       keyId: item?.keyId,
       condition: item?.condition || "",
+      min: item?.min || '',
+      max: item?.max || '',
     },
   })
   const enterValueManually = watch("enterValueManually")
@@ -340,6 +342,23 @@ function Form({
   });
 
   const isKeyDisabled = !!item;
+
+  const { hasMinMaxFields, maxLabel, minLabel, } = useMemo(() => {
+    const hasMinMaxFields = enterValueManually;
+    let minLabel = 'Min';
+    let maxLabel = 'Max';
+
+    if (enterValueManually) {
+      minLabel = 'Min characters (optional)';
+      maxLabel = 'Max characters (optional)';
+    }
+
+    return {
+      hasMinMaxFields,
+      minLabel,
+      maxLabel,
+    };
+  }, [enterValueManually]);
 
   return (
     <>
@@ -494,7 +513,16 @@ function Form({
                 render={({ field: { value, onChange } }) => {
                   return (
                     <div className="px-4 flex items-center space-x-2">
-                      <Switch id="enterValueManually" checked={value} onCheckedChange={() => onChange(!value)} />
+                      <Switch 
+                        id="enterValueManually" 
+                        checked={value} 
+                        onCheckedChange={() => {
+                          const v = !value;
+                          onChange(v);
+                          setValue('min', v === item?.enterValueManually ? (item.min || '') : '');
+                          setValue('max', v === item?.enterValueManually ? (item.max || '') : '');
+                        }} 
+                      />
                       <Label secondary htmlFor="enterValueManually">
                         Enter value manually if selected
                       </Label>
@@ -523,6 +551,25 @@ function Form({
                 {!!errors.enterValueManuallyLabel && (
                   <span className="text-xs text-destructive">{`${errors.enterValueManuallyLabel.message || ""}`}</span>
                 )}
+              </div>
+            )}
+
+            {hasMinMaxFields && (
+              <div className="px-4 flex flex-col gap-y-2 md:flex-row md:gap-x-2">
+                <div className="md:flex-1">
+                  <Label htmlFor="min">{minLabel}</Label>
+                  <Input
+                    {...register("min", { pattern: /^\d+$/ })}
+                    name="min"
+                  />
+                </div>
+                <div className="md:flex-1">
+                  <Label htmlFor="max">{maxLabel}</Label>
+                  <Input
+                    {...register("max", { pattern: /^\d+$/ })}
+                    name="max"
+                  />
+                </div>
               </div>
             )}
 
