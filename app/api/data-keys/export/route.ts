@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { isAuthenticated } from "@/app/actions/is-authenticated";
 import { exportDataKeys } from "@/app/actions/data-keys";
 import logger from "@/lib/logger";
-import { startOrJoinImportJob, buildImportContentKey } from "@/lib/import-jobs";
+import { startOrJoinImportJob, buildImportContentKey, IMPORT_JOB_EXPORT_STOPPED_MESSAGE, IMPORT_JOB_MAX_DURATION_MS } from "@/lib/import-jobs";
 
 export async function POST(req: NextRequest) {
     try {
@@ -27,6 +27,8 @@ export async function POST(req: NextRequest) {
                 scriptsIds: body.scriptsIds,
                 overWriteScriptWithId: body.overWriteScriptWithId,
             }),
+            // the keys are saved on the other editor, which is not rolled back if this job is stopped
+            stoppedMessage: IMPORT_JOB_EXPORT_STOPPED_MESSAGE(IMPORT_JOB_MAX_DURATION_MS),
             run: () => exportDataKeys({ ...body, requestKey, }),
         });
 

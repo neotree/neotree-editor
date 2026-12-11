@@ -19,6 +19,7 @@ import {
 } from '@/lib/fraction-data-keys';
 import { _updateDataKeysRefs } from './_update_data_keys_refs';
 import { _syncConditionRefsAfterReplacement } from './_sync_condition_refs';
+import { throwIfImportCancelled } from '@/lib/server/import-cancellation';
 import { createProgressReporter } from '@/lib/in-progress';
 import {
     ContentWriteBusyError,
@@ -429,6 +430,8 @@ async function saveDataKeysNow({
                     ...item
                 } of data
             ) {
+                // an import stopped by its watchdog (outside the per-key catch, so it ends the save)
+                throwIfImportCancelled();
                 try {
                     const normalizedItem = normalizeIncomingDataKeyPatch(item);
 
