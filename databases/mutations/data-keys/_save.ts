@@ -237,13 +237,38 @@ async function buildOptionUnlinkPlan({
 }
 
 export async function _saveDataKeys(params: SaveDataKeysParams): Promise<SaveDataKeysResponse> {
+    // Options of linked data keys are kept identical to their linked lists (NEOAPP-1606). A dry run changes nothing.
+    const saveAndSync = async () => {
+        if (params.dryRun) return saveDataKeysNow(params);
+        const { withLinkedOptionListSync, getScreenKeyId } = await import('@/databases/mutations/linked-option-lists');
+        const uniqueKeys = new Set(params.data.map((item) => `${item.uniqueKey || ''}`).filter(Boolean));
+        return withLinkedOptionListSync({
+            draftOrigin: params.draftOrigin,
+            userId: params.userId,
+            client: params.client,
+            // A save may name the key by uuid only, so every linked list is checked when uniqueKeys are missing.
+            // Besides the keys themselves, the questions using them are followed: saving a key's options updates
+            // those questions' items too, and that change must reach the lists they are linked with.
+            pick: async (member) => {
+                const all = !uniqueKeys.size || params.data.some((item) => !item.uniqueKey);
+                if (member.kind === 'data_key') return all || uniqueKeys.has(member.dataKeyId);
+                if (member.kind === 'field_items') return all || uniqueKeys.has(member.fieldKeyId);
+                if (member.kind === 'screen_items') {
+                    if (all) return true;
+                    const keyId = await getScreenKeyId(member.screenId, params.client);
+                    return !!keyId && uniqueKeys.has(keyId);
+                }
+                return false;
+            },
+        }, () => saveDataKeysNow(params));
+    };
     // A standalone save waits its turn behind this editor's other writers (an import, a publish, another
     // save) instead of colliding with them; inside a caller's transaction the caller already holds it.
-    if (params.client || holdsContentWriteLock()) return saveDataKeysNow(params);
+    if (params.client || holdsContentWriteLock()) return saveAndSync();
     try {
         return await withContentWriteLock(
             { label: await describeWriter(params.draftOrigin === 'import' ? 'an import of data keys' : 'a data key save', params.userId) },
-            () => saveDataKeysNow(params),
+            () => saveAndSync(),
         );
     } catch (e: any) {
         if (!(e instanceof ContentWriteBusyError)) throw e;

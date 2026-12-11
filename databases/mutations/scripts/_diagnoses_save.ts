@@ -177,5 +177,22 @@ async function _saveDiagnosesNow({ data, broadcastAction, syncSilently, userId, 
 
 /** Queued behind this editor's other content writers (lib/server/content-write-lock.ts), unless inside a caller's transaction. */
 export async function _saveDiagnoses(...args: Parameters<typeof _saveDiagnosesNow>): ReturnType<typeof _saveDiagnosesNow> {
-    return queueContentWrite('a diagnosis save', args[0] as any, () => _saveDiagnosesNow(...args));
+    return queueContentWrite('a diagnosis save', args[0] as any, async () => {
+        // A linked script's CDS-suggested list is kept identical to its linked lists (NEOAPP-1606).
+        const { withLinkedOptionListSync, cdsMemberPicker } = await import('@/databases/mutations/linked-option-lists');
+        // only the linked lists of the scripts these rows belong to
+        const rows = args[0].data || [];
+        const pick = cdsMemberPicker('cds_diagnoses', {
+            scriptIds: rows.map((row) => row.scriptId),
+            rowIds: rows.filter((row) => !row.scriptId && row.diagnosisId).map((row) => `${row.diagnosisId}`),
+            unknownRows: rows.some((row) => !row.scriptId && !row.diagnosisId),
+            client: args[0].client,
+        });
+        return withLinkedOptionListSync({
+            draftOrigin: args[0].draftOrigin,
+            userId: args[0].userId || undefined,
+            client: args[0].client,
+            pick,
+        }, () => _saveDiagnosesNow(...args));
+    });
 }
