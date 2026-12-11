@@ -23,13 +23,19 @@ type Scenario = {
 /** A parent with a screen that lists two of its options, and a library key of their type that is not an option yet. */
 async function findScenario(): Promise<Scenario> {
     const sql = postgres(process.env.E2E_DATABASE_URL!, { max: 1 });
+    // A key's options as a JSON array, however they are stored (an array, or that array encoded in a
+    // string, which is how most saved keys hold them). `alias` is a table alias written in this file.
+    const OPTIONS = (alias: 'dk' | 'k') => sql.unsafe(
+        `(case jsonb_typeof(${alias}.options) when 'array' then ${alias}.options when 'string' then (${alias}.options #>> '{}')::jsonb else '[]'::jsonb end)`,
+    );
     try {
         const [row] = await sql`
             with parents as (
-                select dk.uuid, dk.unique_key, dk.options
+                -- the editor stores options either as a JSON array or as that array encoded in a string
+                select dk.uuid, dk.unique_key, ${OPTIONS('dk')} as options
                 from nt_data_keys dk
                 where dk.deleted_at is null
-                  and (case when jsonb_typeof(dk.options) = 'array' then jsonb_array_length(dk.options) else 0 end) >= 3
+                  and jsonb_array_length(${OPTIONS('dk')}) >= 3
                   and not exists (select 1 from nt_data_keys_drafts d where d.unique_key = dk.unique_key)
             ),
             owned as (
@@ -44,7 +50,7 @@ async function findScenario(): Promise<Scenario> {
                 select o.*, k.name, k.data_type
                 from owned o join nt_data_keys k on k.unique_key = o.option_key
                 where k.deleted_at is null and length(k.name) >= 3
-                  and (jsonb_typeof(k.options) <> 'array' or k.options = '[]'::jsonb)
+                  and ${OPTIONS('k')} = '[]'::jsonb
                   and (select count(*) from nt_data_keys n where n.name = k.name and n.deleted_at is null) = 1
             )
             select a.uuid as parent_id, a.unique_key as parent_unique_key, a.screen_id,
@@ -58,7 +64,7 @@ async function findScenario(): Promise<Scenario> {
                 where k.deleted_at is null and k.data_type = a.data_type and length(k.name) >= 4
                   and not (select p.options from parents p where p.unique_key = a.unique_key) ? k.unique_key
                   and k.unique_key <> a.unique_key
-                  and (jsonb_typeof(k.options) <> 'array' or k.options = '[]'::jsonb)
+                  and ${OPTIONS('k')} = '[]'::jsonb
                   and (select count(*) from nt_data_keys n where n.name = k.name and n.deleted_at is null) = 1
                 order by k.name limit 1
             ) r on true
