@@ -2,7 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useForm, Controller } from 'react-hook-form';
-import { EditIcon, ExternalLinkIcon, EyeIcon, MoreVertical, PlusIcon, TrashIcon } from 'lucide-react';
+import { ArrowLeftRightIcon, EditIcon, ExternalLinkIcon, EyeIcon, MoreVertical, PlusIcon, TrashIcon } from 'lucide-react';
 import { arrayMoveImmutable } from "array-move";
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
@@ -32,7 +32,6 @@ import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { useConfirmModal } from '@/hooks/use-confirm-modal';
-import { useAlertModal } from "@/hooks/use-alert-modal";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DataTable } from '@/components/data-table';
 import { dataKeyTypes } from '@/constants';
@@ -52,7 +51,15 @@ import type { DataKey } from '@/contexts/data-keys';
 import { buildDataKeyParentIndex, getDataKeyParentTitle, wouldCreateDataKeyCycle } from '@/lib/data-key-children';
 import { normalizeDataKeyType } from '@/lib/data-key-types';
 import { fetchDataKeyUnlinkImpact, type DeleteImpactItem } from './delete-confirmation';
-import { DataKeyDeleteReplacementDialog } from './delete-replacement-dialog';
+import { DataKeyOptionChangeDialog, type OptionChangeRequest } from './option-change-dialog';
+import {
+    getOptionReplacementCandidates,
+    isReplaceableOption,
+    replaceOptionEdit,
+    undoOptionEdit,
+    unlinkOptionEdit,
+    type DataKeyOptionEdits,
+} from '@/lib/data-key-option-edits';
 import { MergeChangeTotals, MergeReport } from './merge/merge-report';
 import { Callout } from './merge/shared';
 import type { OperationPreview } from '@/databases/mutations/data-keys';
@@ -98,7 +105,6 @@ function Form({
 
     const { allDataKeys: dataKeys, loadingDataKeys, saving, saveDataKeys, getLatestDataKeys } = useDataKeysCtx();
     const { confirm, } = useConfirmModal();
-    const { alert } = useAlertModal();
     const viewOnly = useContentViewOnly("dataKeys", null);
 
     const dataKey = useMemo(() => dataKeys.find(k => (
@@ -197,10 +203,12 @@ function Form({
         clearOnDefault: true,
         shallow: true,
     });
-    const [preparingUnlink, setPreparingUnlink] = useState(false);
-    const [unlinkDialog, setUnlinkDialog] = useState<null | {
-        children: DataKey[];
+    // Unlink / Replace of options: confirmed (with where they are used) before being queued.
+    const [optionChange, setOptionChange] = useState<null | {
+        request: OptionChangeRequest;
         impact: DeleteImpactItem[];
+        loading: boolean;
+        error: string;
     }>(null);
 
     const dataTypeInfo = dataKeyTypes.find(t => t.value === dataType);
@@ -449,68 +457,70 @@ function Form({
         };
     }, [dataKeys, options, children, dataKey?.uniqueKey, uniqueKeyValue]);
 
-    // Removing an option UNLINKS the child from this data key — the child stays
-    // in the library. Only children that were part of the last-saved options are
-    // recorded for server-side screen sync; unsaved additions are dropped locally.
-    const unlinkOption = useCallback((child: DataKey, replacementUniqueKey?: string) => {
-        const currentOptions = getValues('options') || [];
-        setValue('options', currentOptions.filter(o => o !== child.uniqueKey));
+    // Unlinking removes an option from this data key and from every question it owns; replacing puts
+    // another library key in its place there. The child stays in the library either way. Only options
+    // that were part of the last-saved list change questions; unsaved additions are just edited locally.
+    const savedOptions = useMemo(() => dataKey?.options || [], [dataKey?.options]);
 
-        const isSavedOption = (dataKey?.options || []).includes(child.uniqueKey);
-        if (!isSavedOption) return;
+    const getOptionEdits = useCallback((): DataKeyOptionEdits => ({
+        options: getValues('options') || [],
+        deletedUniqueKeys: getValues('deletedUniqueKeys') || [],
+        optionReplacements: getValues('optionReplacements') || {},
+    }), [getValues]);
 
-        const currentDeleted = getValues('deletedUniqueKeys') || [];
-        setValue('deletedUniqueKeys', Array.from(new Set([...currentDeleted, child.uniqueKey])));
+    const setOptionEdits = useCallback((edits: DataKeyOptionEdits) => {
+        setValue('options', edits.options);
+        setValue('deletedUniqueKeys', edits.deletedUniqueKeys);
+        setValue('optionReplacements', edits.optionReplacements);
+    }, [setValue]);
 
-        if (replacementUniqueKey) {
-            setValue('optionReplacements', {
-                ...(getValues('optionReplacements') || {}),
-                [child.uniqueKey]: replacementUniqueKey,
+    const openOptionChange = useCallback(async (mode: OptionChangeRequest['mode'], childrenToChange: DataKey[]) => {
+        if (!childrenToChange.length) return;
+        const request: OptionChangeRequest = { mode, children: childrenToChange };
+
+        const savedChildren = childrenToChange.filter(child => (
+            !!dataKey?.uniqueKey && savedOptions.includes(child.uniqueKey)
+        ));
+        setOptionChange({ request, impact: [], loading: !!savedChildren.length, error: '' });
+        if (!savedChildren.length) return;
+
+        try {
+            const impact = await fetchDataKeyUnlinkImpact(
+                dataKey!.uniqueKey,
+                savedChildren.map(child => child.uniqueKey),
+            );
+            setOptionChange(current => current?.request === request ? { ...current, impact, loading: false } : current);
+        } catch (e: any) {
+            setOptionChange(current => current?.request === request
+                ? { ...current, loading: false, error: e.message || 'Failed to check option usage.' }
+                : current);
+        }
+    }, [dataKey, savedOptions]);
+
+    const applyOptionChange = useCallback((replacementUniqueKey?: string) => {
+        const request = optionChange?.request;
+        if (!request) return;
+        let edits = getOptionEdits();
+        if (request.mode === 'replace' && replacementUniqueKey) {
+            edits = replaceOptionEdit(edits, { child: request.children[0].uniqueKey, replacement: replacementUniqueKey, savedOptions });
+        } else {
+            request.children.forEach(child => {
+                edits = unlinkOptionEdit(edits, { child: child.uniqueKey, savedOptions });
             });
         }
-    }, [getValues, setValue, dataKey?.options]);
+        setOptionEdits(edits);
+        setOptionChange(null);
+    }, [optionChange, getOptionEdits, setOptionEdits, savedOptions]);
 
-    const handleUnlinkOptions = useCallback(async (childrenToUnlink: DataKey[]) => {
-        if (!childrenToUnlink.length) return;
-
-        const savedChildren = childrenToUnlink.filter(child => (
-            !!dataKey?.uniqueKey && (dataKey?.options || []).includes(child.uniqueKey)
-        ));
-
-        if (savedChildren.length) {
-            try {
-                setPreparingUnlink(true);
-                const impact = await fetchDataKeyUnlinkImpact(
-                    dataKey!.uniqueKey,
-                    savedChildren.map(child => child.uniqueKey),
-                );
-                if (impact.some(item => item.scripts.length > 0)) {
-                    setUnlinkDialog({ children: childrenToUnlink, impact });
-                    return;
-                }
-            } catch (e: any) {
-                alert({
-                    title: 'Error',
-                    message: `Failed to check option usage: ${e.message}`,
-                    variant: 'error',
-                });
-                return;
-            } finally {
-                setPreparingUnlink(false);
-            }
-        }
-
-        const titles = childrenToUnlink
-            .map(child => `"${child.name || child.label || child.uniqueKey}"`)
-            .join(', ');
-
-        confirm(() => childrenToUnlink.forEach(child => unlinkOption(child)), {
-            title: childrenToUnlink.length === 1 ? 'Unlink option' : `Unlink ${childrenToUnlink.length} options`,
-            message: `${titles} will be unlinked from this data key. ${childrenToUnlink.length === 1 ? 'It' : 'They'} will NOT be deleted from the library.`,
-            positiveLabel: 'Unlink',
-            danger: true,
-        });
-    }, [dataKey, alert, confirm, unlinkOption]);
+    const replacementCandidates = useMemo(() => {
+        const request = optionChange?.request;
+        if (request?.mode !== 'replace' || !request.children[0]) return [];
+        return getOptionReplacementCandidates({
+            dataKeys,
+            parentUniqueKey: `${dataKey?.uniqueKey || uniqueKeyValue || ''}`,
+            child: request.children[0],
+        }).sort((a, b) => `${a.name || a.uniqueKey}`.localeCompare(`${b.name || b.uniqueKey}`));
+    }, [optionChange?.request, dataKeys, dataKey?.uniqueKey, uniqueKeyValue]);
 
     // Queued unlinks are applied on save — this keeps them reviewable (and
     // undoable) instead of invisible between removal and save.
@@ -530,20 +540,18 @@ function Form({
     }, [pendingUnlinkKeys, pendingReplacementsMap, dataKeys]);
 
     const undoUnlink = useCallback((uniqueKey: string) => {
-        setValue('deletedUniqueKeys', (getValues('deletedUniqueKeys') || []).filter(k => k !== uniqueKey));
+        setOptionEdits(undoOptionEdit(getOptionEdits(), { uniqueKey, savedOptions }));
+    }, [getOptionEdits, setOptionEdits, savedOptions]);
 
-        const replacementsLeft = { ...(getValues('optionReplacements') || {}) };
-        delete replacementsLeft[uniqueKey];
-        setValue('optionReplacements', replacementsLeft);
-
-        const currentOptions = getValues('options') || [];
-        if (!currentOptions.includes(uniqueKey)) {
-            setValue('options', [...currentOptions, uniqueKey]);
-        }
-    }, [getValues, setValue]);
+    const pendingReplacementCount = pendingUnlinks.filter(item => !!item.replacementTitle).length;
+    const pendingRemovalCount = pendingUnlinks.length - pendingReplacementCount;
+    const describePendingChanges = () => [
+        pendingRemovalCount ? `unlinking ${pendingRemovalCount === 1 ? 'an option' : `${pendingRemovalCount} options`}` : '',
+        pendingReplacementCount ? `replacing ${pendingReplacementCount === 1 ? 'an option' : `${pendingReplacementCount} options`}` : '',
+    ].filter(Boolean).join(' and ');
 
     // While saving, the save progress dialog (data keys context) shows what is happening instead.
-    const displayLoader = loadingDataKeys || preparingUnlink;
+    const displayLoader = loadingDataKeys;
 
     const renderAffectedTables = useCallback((affected?: UpdateDataKeysRefsResponse['affected']) => {
         if (!affected) return null;
@@ -743,23 +751,18 @@ function Form({
         <>
             {displayLoader && <Loader overlay />}
 
-            <DataKeyDeleteReplacementDialog
-                mode="unlink"
-                open={!!unlinkDialog}
-                impact={unlinkDialog?.impact || []}
-                dataKeys={children.filter(k => !k.missing && !(unlinkDialog?.children || []).some(c => c.uniqueKey === k.uniqueKey))}
-                title="Choose replacements before unlinking"
+            <DataKeyOptionChangeDialog
+                request={optionChange?.request || null}
+                parentTitle={dataKey?.name || nameValue || dataKey?.label || 'this data key'}
+                impact={optionChange?.impact || []}
+                loadingImpact={optionChange?.loading}
+                impactError={optionChange?.error}
+                candidates={replacementCandidates}
+                currentOptions={options || []}
                 onOpenChange={(open) => {
-                    if (!open) setUnlinkDialog(null);
+                    if (!open) setOptionChange(null);
                 }}
-                onConfirm={({ replacements }) => {
-                    (unlinkDialog?.children || []).forEach(child => {
-                        const replacementUuid = replacements[child.uuid];
-                        const replacement = dataKeys.find(k => k.uuid === replacementUuid);
-                        unlinkOption(child, replacement?.uniqueKey);
-                    });
-                    setUnlinkDialog(null);
-                }}
+                onConfirm={applyOptionChange}
             />
 
             <Card>
@@ -808,10 +811,13 @@ function Form({
                                                         const leaving = (getValues('options') || []).filter(o => savedOptions.includes(o));
                                                         setValue('deletedUniqueKeys', Array.from(new Set([...pendingUnlinks, ...leaving])));
                                                         setValue('options', []);
+                                                        // nothing is left to take their place
+                                                        setValue('optionReplacements', {});
                                                     } else {
                                                         // Back to a type with options: the saved options return, so they are no longer unlinked.
                                                         setValue('options', savedOptions);
                                                         setValue('deletedUniqueKeys', pendingUnlinks.filter(k => !savedOptions.includes(k)));
+                                                        setValue('optionReplacements', {});
                                                     }
                                                 }}
                                             >
@@ -1040,7 +1046,7 @@ function Form({
                                                             search={{
                                                                 placeholder: 'Search options',
                                                             }}
-                                                            description="Selected options will be unlinked from this data key — they stay in the library."
+                                                            description="Selected options will be removed from this data key and from the questions in scripts that list them through it. They stay in the library."
                                                             options={children.map(k => ({
                                                                 value: k.uniqueKey,
                                                                 label: k.name,
@@ -1060,7 +1066,7 @@ function Form({
                                                                 const chosen = selectedOptions
                                                                     .map(o => children.find(k => k.uniqueKey === `${o.value}`)!)
                                                                     .filter(k => k);
-                                                                if (chosen.length) setTimeout(() => handleUnlinkOptions(chosen), 0);
+                                                                if (chosen.length) setTimeout(() => openOptionChange('unlink', chosen), 0);
                                                             }}
                                                         />
                                                     )}
@@ -1160,8 +1166,26 @@ function Form({
 
                                                                         {!optionsLocked && (
                                                                             <DropdownMenuItem
+                                                                                disabled={!isReplaceableOption(child)}
+                                                                                onClick={() => setTimeout(() => openOptionChange('replace', [child]), 0)}
+                                                                            >
+                                                                                <ArrowLeftRightIcon className="h-4 w-4 mr-2 shrink-0" />
+                                                                                <span>
+                                                                                    Replace
+                                                                                    {!isReplaceableOption(child) && (
+                                                                                        // a disabled item shows no tooltip: say why here
+                                                                                        <span className="block text-xs">
+                                                                                            {child.missing ? 'Missing from the library' : 'Has options of its own'}: unlink instead
+                                                                                        </span>
+                                                                                    )}
+                                                                                </span>
+                                                                            </DropdownMenuItem>
+                                                                        )}
+
+                                                                        {!optionsLocked && (
+                                                                            <DropdownMenuItem
                                                                                 className="text-destructive"
-                                                                                onClick={() => setTimeout(() => handleUnlinkOptions([child]), 0)}
+                                                                                onClick={() => setTimeout(() => openOptionChange('unlink', [child]), 0)}
                                                                             >
                                                                                 <TrashIcon className="h-4 w-4 mr-2" /> Unlink
                                                                             </DropdownMenuItem>
@@ -1191,7 +1215,7 @@ function Form({
                     <div className="px-4 space-y-4">
                         {!!savedUnlinkOperationId && !pendingUnlinks.length && (
                             <Callout variant="info" className="flex flex-wrap items-center gap-x-2">
-                                <span>Unlinks saved as drafts. You can review exactly what changed, and revert it until it is published.</span>
+                                <span>Option changes saved as drafts. You can review exactly what changed, and revert it until it is published.</span>
                                 <Link href={`/data-keys/merge/history/${savedUnlinkOperationId}`} className="text-primary hover:underline">
                                     View changes
                                 </Link>
@@ -1203,8 +1227,8 @@ function Form({
                                 <DialogHeader>
                                     <DialogTitle>Review changes before saving</DialogTitle>
                                     <DialogDescription>
-                                        Unlinking {pendingUnlinks.length === 1 ? 'an option' : `${pendingUnlinks.length} options`} updates
-                                        the screens linked to this data key. This is exactly what will change.
+                                        {describePendingChanges().replace(/^./, c => c.toUpperCase())} updates every question in the
+                                        scripts that list {pendingUnlinks.length === 1 ? 'it' : 'them'} through this data key. This is exactly what will change.
                                     </DialogDescription>
                                 </DialogHeader>
                                 <div className="max-h-[55vh] space-y-3 overflow-y-auto pr-1">
@@ -1257,10 +1281,10 @@ function Form({
                         {!!pendingUnlinks.length && !isReadOnly && (
                             <div className="rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-3">
                                 <div className="font-medium text-amber-950 dark:text-amber-100">
-                                    Pending unlinks ({pendingUnlinks.length})
+                                    Pending option changes ({pendingUnlinks.length})
                                 </div>
                                 <div className="text-sm text-amber-900 dark:text-amber-100">
-                                    Applied when you save. Linked screens will be updated accordingly; cancelling discards these.
+                                    Applied when you save, to every question in the scripts that list these options through this data key. Cancelling discards them.
                                 </div>
                                 <div className="space-y-1">
                                     {pendingUnlinks.map(item => (
@@ -1273,7 +1297,7 @@ function Form({
                                                 <span className="text-muted-foreground">
                                                     {item.replacementTitle
                                                         ? <> — replaced by <span className="font-medium text-foreground">{item.replacementTitle}</span></>
-                                                        : ' — removed from linked screens'}
+                                                        : ' — unlinked and removed from linked questions'}
                                                 </span>
                                             </div>
                                             <Button
@@ -1375,8 +1399,8 @@ function Form({
                             onClick={() => {
                                 if (pendingUnlinks.length && !isReadOnly) {
                                     confirm(() => router.push('/data-keys'), {
-                                        title: 'Discard pending unlinks?',
-                                        message: `You have ${pendingUnlinks.length} pending unlink${pendingUnlinks.length === 1 ? '' : 's'} that will be lost if you leave without saving.`,
+                                        title: 'Discard pending option changes?',
+                                        message: `You have ${pendingUnlinks.length} pending option change${pendingUnlinks.length === 1 ? '' : 's'} that will be lost if you leave without saving.`,
                                         positiveLabel: 'Leave',
                                         danger: true,
                                     });
