@@ -112,7 +112,75 @@ async function main() {
         const plan = res.dataKeys.find(k => k.uniqueKey === "P")!;
         assert.equal(plan.confidential, true, "stays confidential");
         assert.equal(plan.label, "Plan (DEV)", "other changes still apply");
-        assert.ok(res.warnings.some(w => w.includes("kept it confidential")));
+        assert.deepEqual(plan.confidentiality, { here: "confidential", source: "none", lowered: false, keptBefore: false },
+            "reported for the person importing to decide, not as a warning");
+        assert.ok(!res.warnings.some(w => /confidential/i.test(w)));
+
+        // lowered only when chosen, and only that key
+        const screens = [screenWithField("P", [{ keyId: "A", value: "a", label: "A" }])];
+        const chosen = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, lowerConfidentiality: ["P"],
+        });
+        const lowered = chosen.dataKeys.find(k => k.uniqueKey === "P")!;
+        assert.equal(lowered.confidential, false, "lowered as chosen");
+        assert.equal(lowered.confidentiality?.lowered, true);
+        assert.ok(lowered.changedProps.includes("confidential"), "the preview shows the change");
+        assert.equal(lowered.canSave, true);
+        const otherChosen = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, lowerConfidentiality: ["SOMETHING-ELSE"],
+        });
+        assert.equal(otherChosen.dataKeys.find(k => k.uniqueKey === "P")!.confidential, true, "another key's choice does not lower this one");
+
+        // label-only on the source: lowered to label-only, not to nothing
+        const labelOnly = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: [{ ...dev[0], confidentialLabelOnly: true }, dev[1]], importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, lowerConfidentiality: ["P"],
+        });
+        const lo = labelOnly.dataKeys.find(k => k.uniqueKey === "P")!;
+        assert.deepEqual([lo.confidential, lo.confidentialLabelOnly, lo.confidentiality?.source], [false, true, "label_only"]);
+
+        // the base records the level this editor ended up with
+        assert.equal(plan.sourceSnapshot.hereConfidentiality, "confidential");
+        assert.equal(lowered.sourceSnapshot.hereConfidentiality, "none");
+
+        // kept at the last import (the source had the same level then, and this editor kept this level):
+        // flagged, so it is not asked as new
+        const base = { P: { name: "Plan", label: "Plan", dataType: "dropdown", options: ["A"], confidential: false, confidentialLabelOnly: false, hereConfidentiality: "confidential" as const } };
+        const again = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, baseDataKeys: base,
+        });
+        assert.equal(again.dataKeys.find(k => k.uniqueKey === "P")!.confidentiality?.keptBefore, true);
+        // raised here since the last import (both sides had none then): a new decision, not "kept before"
+        const raisedHere = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, baseDataKeys: { P: { ...base.P, hereConfidentiality: "none" as const } },
+        });
+        assert.equal(raisedHere.dataKeys.find(k => k.uniqueKey === "P")!.confidentiality?.keptBefore, false, "raised here since: asked as new");
+        // an older record that doesn't say what this editor had: asked as new
+        const { hereConfidentiality: _unrecorded, ...olderBase } = base.P;
+        const older = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, baseDataKeys: { P: olderBase },
+        });
+        assert.equal(older.dataKeys.find(k => k.uniqueKey === "P")!.confidentiality?.keptBefore, false, "unrecorded: asked as new");
+        // the source lowered it since the last import: a new difference
+        const changed = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "three_way",
+            importedScreens: screens, baseDataKeys: { P: { ...base.P, confidential: true } },
+        });
+        assert.equal(changed.dataKeys.find(k => k.uniqueKey === "P")!.confidentiality?.keptBefore, false);
+
+        // "add what is missing" never touches confidentiality, so there is nothing to decide
+        const additive = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], mode: "additive",
+            importedScreens: screens, lowerConfidentiality: ["P"],
+        });
+        const add = additive.dataKeys.find(k => k.uniqueKey === "P")!;
+        assert.equal(add.confidential, true);
+        assert.equal(add.confidentiality, undefined);
         const up = await parseImportedDataKeys({
             localDataKeys: [{ ...live[0], confidential: false }, live[1]], importedDataKeys: [{ ...dev[0], confidential: true }, dev[1]], importedScrappedKeys: [], mode: "three_way",
             importedScreens: [screenWithField("P", [{ keyId: "A", value: "a", label: "A" }])],
@@ -233,6 +301,38 @@ async function main() {
             importedDataKeys: [], importedScrappedKeys: [], importedNuidSearchFields: [nuid("BabyTwin", "dropdown", "GONE")],
         });
         assert.equal(twice.nuidSearchFields[0].keyId, undefined, "ambiguous name is not guessed");
+    }
+
+    // ── NEOAPP-1627: key names and labels ─────────────────────────────────────────────────────────────
+    {
+        const screens = [screenWithField("D", [{ keyId: "R", value: "HIVPos", label: "Positive" }])];
+        const live = [dk("D", "DNAPCR", "DNA PCR result", "dropdown", ["R"]), dk("R", "R", "Reactive", "option")];
+        const dev = [dk("D", "DNAPCR", "DNA PCR result", "dropdown", ["R"]), dk("R", "HIVPos", "Positive", "option")];
+        // the base says the source already had HIVPos, so LIVE's old "R" looks like a change made here
+        const base = { D: { name: "DNAPCR", label: "DNA PCR result", dataType: "dropdown", options: ["R"] }, R: { name: "HIVPos", label: "Positive", dataType: "option", options: [] } };
+
+        const trusted = await parseImportedDataKeys({ localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], importedScreens: screens, mode: "three_way", baseDataKeys: base });
+        const keptHere = trusted.dataKeys.find(k => k.uniqueKey === "R")!;
+        assert.equal(keptHere.name, "R", "trusted base: only this editor differs, so its name is kept");
+        assert.deepEqual(keptHere.keptProps, ["name", "label"]);
+
+        const untrusted = await parseImportedDataKeys({ localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], importedScreens: screens, mode: "three_way", baseDataKeys: base, basePropsTrusted: false });
+        const renamed = untrusted.dataKeys.find(k => k.uniqueKey === "R")!;
+        assert.equal(renamed.name, "HIVPos", "older import record: the key's name and label were never applied here, the source's are used");
+        assert.equal(renamed.label, "Positive");
+        assert.deepEqual(renamed.keptProps, []);
+
+        // Adding only: the key keeps this editor's name, and the record says so, so that a later import that
+        // applies the source's changes sees the rename as a change to apply.
+        const additive = await parseImportedDataKeys({ localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], importedScreens: screens, mode: "additive" });
+        const added = additive.dataKeys.find(k => k.uniqueKey === "R")!;
+        assert.equal(added.name, "R");
+        assert.equal(added.sourceSnapshot.name, "R", "additive import records this editor's name");
+        const later = await parseImportedDataKeys({
+            localDataKeys: live, importedDataKeys: dev, importedScrappedKeys: [], importedScreens: screens, mode: "three_way", basePropsTrusted: true,
+            baseDataKeys: Object.fromEntries(additive.dataKeys.map(k => [k.uniqueKey, k.sourceSnapshot])),
+        });
+        assert.equal(later.dataKeys.find(k => k.uniqueKey === "R")!.name, "HIVPos", "then applying the source's changes renames it");
     }
 
     console.log("import option loss fix tests passed");

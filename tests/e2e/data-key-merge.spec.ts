@@ -256,9 +256,10 @@ test('unlinking an option is reviewed before saving, then can be reverted', asyn
             await picker.click();
             await page.getByRole('dialog').last().getByRole('button').nth(1).click();
         }
-        await replacementDialog.getByRole('button', { name: /Replace and unlink|Continue/ }).click();
+        // Unlinking no longer needs a replacement (NEOAPP-1624): the dialog confirms with "Unlink".
+        await replacementDialog.getByRole('button', { name: /^(Replace and unlink|Continue|Unlink)$/ }).click();
     }
-    await expect(page.getByText(/^Pending unlinks \(\d+\)$/)).toBeVisible();
+    await expect(page.getByText(/^Pending (unlinks|option changes) \(\d+\)$/)).toBeVisible();
 
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     const review = page.getByRole('dialog').filter({ hasText: 'Review changes before saving' });

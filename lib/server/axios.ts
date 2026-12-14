@@ -3,6 +3,7 @@ import axios from "axios";
 import logger from "@/lib/logger";
 import { REMOTE_EDITOR_TIMEOUT_MS } from "@/lib/remote-timeout";
 import { _getSiteApiKey } from "@/databases/queries/sites";
+import { currentImportSignal } from "@/lib/server/import-cancellation";
 
 export async function getSiteAxiosClient(siteId: string, site?: {
     link: string;
@@ -33,6 +34,10 @@ export async function getSiteAxiosClient(siteId: string, site?: {
         if (config.headers) {
             config.headers['x-api-key'] = apiKey;
         }
+        // A request made by an import is aborted when the import is stopped (lib/import-jobs.ts's watchdog),
+        // instead of waiting out the request timeout on a source editor that stopped answering.
+        const importSignal = currentImportSignal();
+        if (importSignal && !config.signal) config.signal = importSignal;
         logger.log(`AXIOS [${config.method}]`, [`${siteLink}/api`, config.url].join(''));
         return config;
     });

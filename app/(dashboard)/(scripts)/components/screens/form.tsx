@@ -71,6 +71,7 @@ import { useUnsavedChangesGuard } from "@/hooks/use-unsaved-changes-guard";
 import { ContentSyncBanner } from "../content-sync-banner";
 import { useDataKeysCtx } from "@/contexts/data-keys";
 import { ConditionalExpressionModal } from "@/components/conditional-expression-modal";
+import { LinkedListNoticeBanner } from "@/components/linked-option-lists/notice";
 import { ConditionEditor, useConditionKeys } from "@/components/conditional-expression";
 import { collectNewOutcomeKeyCollisions, getOutcomeCollectionForScreenType, getUnavailableOutcomeKeys, type ConditionKey } from "@/lib/conditional-expression";
 
@@ -1531,6 +1532,12 @@ export function ScreenForm(props: Props) {
             {hasItems && (
                 <>
                     <Separator className="my-20" />
+
+                    <LinkedListNoticeBanner
+                        member={formData?.screenId ? { kind: 'screen_items', screenId: formData.screenId } : null}
+                        refreshKey={(formData?.items || []).map((item) => item?.keyId).join(',')}
+                        className="mb-4"
+                    />
 
                     <Items
                         form={form}

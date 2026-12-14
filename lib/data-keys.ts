@@ -306,9 +306,33 @@ export type ImportedDataKeyBase = {
     options: string[];
     confidential?: boolean;
     confidentialLabelOnly?: boolean;
+    /**
+     * The confidentiality this editor ended up with at that import (three-way imports). Absent in older
+     * records: then it can't be told whether a stricter level here was kept then or raised since.
+     */
+    hereConfidentiality?: ConfidentialityLevel;
 };
 
+export type ConfidentialityLevel = 'confidential' | 'label_only' | 'none';
+
+/** A key the source has less confidential than this editor (three-way imports): kept unless chosen. */
+export type ImportedDataKeyConfidentiality = {
+    here: ConfidentialityLevel;
+    source: ConfidentialityLevel;
+    /** Lowered to the source's level, because the person importing chose to. */
+    lowered: boolean;
+    /** The source already had this level at the last import, and this editor kept its own. */
+    keptBefore: boolean;
+};
+
+const confidentialityRank = (k?: { confidential?: boolean | null; confidentialLabelOnly?: boolean | null } | null) =>
+    (k?.confidential ? 2 : k?.confidentialLabelOnly ? 1 : 0);
+const CONFIDENTIALITY_LEVELS: ConfidentialityLevel[] = ['none', 'label_only', 'confidential'];
+
 const DATA_KEY_IMPORT_MERGED_PROPS = ['name', 'label', 'dataType', 'refId', 'confidential', 'confidentialLabelOnly', 'metadata'] as const;
+
+/** Key properties an import snapshot records (besides options and confidentiality). */
+const DATA_KEY_SNAPSHOT_PROPS = ['name', 'label', 'dataType'] as const;
 
 /** Properties that hold another data key's uniqueKey inside a screen, field or item. */
 const KEY_REFERENCE_PROPS = ['keyId', 'refKeyId', 'minDateKeyId', 'maxDateKeyId', 'minTimeKeyId', 'maxTimeKeyId', 'refIdDataKey'] as const;
@@ -341,8 +365,10 @@ export async function parseImportedDataKeys({
     importedNuidSearchFields = [],
     mode = 'additive',
     baseDataKeys = null,
+    basePropsTrusted = true,
     takenUniqueKeys = new Set<string>(),
     isOptionUsedOutsideImport,
+    lowerConfidentiality = [],
 }: {
     localDataKeys: Awaited<ReturnType<typeof _getDataKeys>>['data'];
     importedDataKeys: DataKey[];
@@ -355,11 +381,24 @@ export async function parseImportedDataKeys({
     mode?: ImportedDataKeysMode;
     /** This editor's uniqueKey -> the source key as it was at the last import (three-way mode). */
     baseDataKeys?: Record<string, ImportedDataKeyBase> | null;
+    /**
+     * The base's names, labels and types are the ones this editor took. False for older records, which
+     * stored the source's even where this editor kept its own (an import that only added options): then
+     * a difference can't be read as a change made here, and the source's value is applied (three-way).
+     * Their option lists are still used (those imports did add the source's options).
+     */
+    basePropsTrusted?: boolean;
     /** uniqueKeys that exist on this editor but are not in localDataKeys (e.g. deleted keys). */
     takenUniqueKeys?: Set<string>;
     /** True when screens outside the imported scripts still use this option under this parent key. */
     isOptionUsedOutsideImport?: (parentUniqueKey: string, optionUniqueKey: string) => boolean;
+    /**
+     * This editor's uniqueKeys of keys to lower to the source's confidentiality (three-way mode). An import
+     * never lowers confidentiality on its own: only for the keys the person importing chose.
+     */
+    lowerConfidentiality?: string[];
 }) {
+    const lowerConfidentialityKeys = new Set(lowerConfidentiality);
     const warnings: string[] = [];
 
     const localByUniqueKey = new Map(localDataKeys.map(k => [k.uniqueKey, k]));
@@ -461,6 +500,9 @@ export async function parseImportedDataKeys({
         let addedOptions: string[] = [];
         let removedOptions: string[] = [];
         let keptRemovals: string[] = [];
+        // Properties this editor changed since the last import, kept (three-way).
+        const keptProps: string[] = [];
+        let confidentiality: ImportedDataKeyConfidentiality | undefined;
         let next: Record<string, any>;
 
         if (!local) {
@@ -488,25 +530,44 @@ export async function parseImportedDataKeys({
                     if (prop === 'confidential' || prop === 'confidentialLabelOnly') return;
                     const s = (k as any)[prop];
                     const t = (local as any)[prop];
-                    const b = (base as any)?.[prop];
+                    const b = basePropsTrusted ? (base as any)?.[prop] : undefined;
                     if (sameImportValue(s, t)) return;
                     if (s === undefined) return;
                     // Only the target changed it since the last import: keep the target's value.
-                    if (base && b !== undefined && sameImportValue(s, b) && !sameImportValue(t, b)) return;
+                    if (base && b !== undefined && sameImportValue(s, b) && !sameImportValue(t, b)) {
+                        keptProps.push(prop);
+                        return;
+                    }
                     next[prop] = s;
                 });
+            } else {
+                // Nothing but options is applied: remember this editor's values as the agreed ones, so that a
+                // later import that applies the source's changes sees the source's (different) values as
+                // changes to apply, not as changes made here.
+                DATA_KEY_SNAPSHOT_PROPS.forEach(prop => { (sourceSnapshot as any)[prop] = (local as any)[prop]; });
             }
             if (mode === 'three_way') {
-                // An import can make a key more confidential, never less: lowering it would expose data
-                // (and publishing refuses an unconfirmed downgrade anyway).
-                const rank = (k: any) => (k?.confidential ? 2 : k?.confidentialLabelOnly ? 1 : 0);
-                const sourceRank = rank(k);
-                const localRank = rank(local);
-                const finalRank = Math.max(sourceRank, localRank);
+                // An import can make a key more confidential. It makes one less confidential only when the
+                // person importing chose that key (it exposes data; publishing asks again before it goes live).
+                const sourceRank = confidentialityRank(k);
+                const localRank = confidentialityRank(local);
+                const lowered = sourceRank < localRank && lowerConfidentialityKeys.has(uniqueKey);
+                const finalRank = lowered ? sourceRank : Math.max(sourceRank, localRank);
                 next.confidential = finalRank === 2;
                 next.confidentialLabelOnly = finalRank === 1;
+                sourceSnapshot.hereConfidentiality = CONFIDENTIALITY_LEVELS[finalRank];
                 if (sourceRank < localRank) {
-                    warnings.push(`Data key "${local.label || local.name}": kept it ${localRank === 2 ? 'confidential' : 'confidential (label only)'} here; the source has it less confidential.`);
+                    // undefined in snapshots older than confidentiality in them: then it was never decided
+                    const baseRank = base && (base.confidential !== undefined || base.confidentialLabelOnly !== undefined)
+                        ? confidentialityRank(base) : null;
+                    confidentiality = {
+                        here: CONFIDENTIALITY_LEVELS[localRank],
+                        source: CONFIDENTIALITY_LEVELS[sourceRank],
+                        lowered,
+                        // Decided at the last import: the source had this level then, and this editor kept the
+                        // level it has now. A level raised here since (or not recorded) is a new decision.
+                        keptBefore: baseRank === sourceRank && base?.hereConfidentiality === CONFIDENTIALITY_LEVELS[localRank],
+                    };
                 }
             }
             if (keptRemovals.length) {
@@ -532,7 +593,13 @@ export async function parseImportedDataKeys({
             addedOptions,
             removedOptions,
             changedProps: changedProps as string[],
+            /** This editor's type before the import (absent for a new key). */
+            previousDataType: local?.dataType,
+            /** This editor's name before the import (absent for a new key). */
+            previousName: local?.name,
+            keptProps,
             isNew: !local,
+            confidentiality,
             isDifferentFromLocal,
             isReferenced: referenced.has(k.uniqueKey),
             canSave: false,
@@ -687,9 +754,10 @@ function mergeImportedOptionKeys({
     const targetSet = new Set(target);
     const sourceSet = new Set(source);
     const added = source.filter(o => !targetSet.has(o));
-    if (additiveOnly || !base) return { options: [...target, ...added], added, removed: [] };
-    const baseSet = new Set(base);
-    const removed = target.filter(o => baseSet.has(o) && !sourceSet.has(o));
+    if (additiveOnly) return { options: [...target, ...added], added, removed: [] };
+    // without a base nothing is removed, but the order is the source's (see mergeOptionKeys)
+    const baseSet = new Set(base || []);
+    const removed = !base ? [] : target.filter(o => baseSet.has(o) && !sourceSet.has(o));
     const removedSet = new Set(removed);
     const result = [...source];
     target.forEach((o, index) => {

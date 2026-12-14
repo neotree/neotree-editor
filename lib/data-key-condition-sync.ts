@@ -33,9 +33,16 @@ export type ScriptConditionSyncResult = {
   screens: ConditionSyncScreenPatch[];
   diagnoses: ConditionSyncDiagnosisPatch[];
   problems: ConditionSyncProblemPatch[];
+  /** The script's NUID Search fields with their conditions rewritten; absent when none changed. */
+  nuidSearchFields?: AnyRecord[];
   /** Number of individual expressions rewritten. */
   rewritten: number;
 };
+
+/** The option values of a NUID Search dropdown: its "value,label" lines. */
+function nuidDropdownValues(values: unknown): string[] {
+  return `${values ?? ""}`.split("\n").map((line) => line.split(",")[0]?.trim() || "").filter(Boolean);
+}
 
 const lower = (value: unknown) => `${value ?? ""}`.trim().toLowerCase();
 
@@ -58,11 +65,14 @@ export function syncScriptConditionReferences({
   screens = [],
   diagnoses = [],
   problems = [],
+  nuidSearchFields = [],
   renames,
 }: {
   screens?: AnyRecord[];
   diagnoses?: AnyRecord[];
   problems?: AnyRecord[];
+  /** The script's NUID Search fields: their keys and dropdown options count as evidence, and their conditions follow. */
+  nuidSearchFields?: AnyRecord[];
   /** Old data key name -> replacement data key name. */
   renames: ConditionNameRename[];
 }): ScriptConditionSyncResult {
@@ -90,6 +100,10 @@ export function syncScriptConditionReferences({
       keyNames.add(lower(field?.key));
       addOptions(field?.key, ((field?.items || []) as AnyRecord[]).map((item) => item?.value));
     }
+  }
+  for (const field of nuidSearchFields) {
+    keyNames.add(lower(field?.key));
+    if (`${field?.type || ""}`.trim() === "dropdown") addOptions(field?.key, nuidDropdownValues(field?.values));
   }
   for (const entity of [...diagnoses, ...problems]) {
     keyNames.add(lower(entity?.key));
@@ -202,6 +216,9 @@ export function syncScriptConditionReferences({
     const patch = syncOutcomes(problem, { problemId: problem.problemId, scriptId: problem.scriptId });
     if (patch) result.problems.push(patch);
   }
+
+  const nuidFields = rewriteList(nuidSearchFields, "condition");
+  if (nuidFields) result.nuidSearchFields = nuidFields;
 
   return result;
 }

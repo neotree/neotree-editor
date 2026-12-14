@@ -21,6 +21,10 @@ export function rowsToSheetData(rows: Record<string, unknown>[]): SheetData {
         if (!headers.includes(key)) headers.push(key);
     }));
 
+    // write-excel-file overflows its stack on a sheet with no cells, so a sheet
+    // with no rows (e.g. a script with no problems) is written with one blank cell.
+    if (!headers.length) return [[null]];
+
     return [
         headers,
         ...rows.map(row => headers.map(key => toCell(row[key]))),

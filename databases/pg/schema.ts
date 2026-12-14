@@ -1714,6 +1714,30 @@ export const dataKeyDuplicateDismissals = pgTable(
   },
 )
 
+// LINKED OPTION LISTS (NEOAPP-1606)
+// Option lists that must stay identical although they sit under different data keys or places: an
+// option added to or removed from one member is applied to the others as drafts. Editor configuration
+// only; never published or sent to the app. See lib/linked-option-lists.ts for the member kinds.
+export type LinkedOptionListMember =
+  | { kind: "data_key"; dataKeyId: string }
+  | { kind: "screen_items"; screenId: string }
+  | { kind: "field_items"; screenId: string; fieldKeyId: string }
+  | { kind: "cds_diagnoses"; scriptId: string }
+  | { kind: "cds_problems"; scriptId: string }
+
+export const linkedOptionLists = pgTable("nt_linked_option_lists", {
+  id: serial("id").primaryKey(),
+  groupId: uuid("group_id").notNull().unique().defaultRandom(),
+  name: text("name").notNull(),
+  members: jsonb("members").$type<LinkedOptionListMember[]>().default([]).notNull(),
+  createdByUserId: uuid("created_by_user_id").references(() => users.userId, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at")
+    .defaultNow()
+    .notNull()
+    .$onUpdate(() => new Date()),
+})
+
 // SCRIPT IMPORT SOURCES
 // One row per script on this editor that was imported from another editor (e.g. LIVE <- DEV).
 // - base_snapshot: the source content this script's PUBLISHED state corresponds to (the common ancestor
@@ -1734,6 +1758,46 @@ export type ScriptImportSnapshot = {
     diagnoses: Record<string, string>
     problems: Record<string, string>
   }
+  /**
+   * 2: `dataKeys` holds, for keys that existed here, the names and labels this editor ended up with (an
+   * import that only adds options keeps this editor's), and `target` is recorded when the import settles.
+   * Older snapshots may hold source values this editor never took, so they are not trusted for that.
+   */
+  version?: 2
+  /**
+   * This editor's own copy of the script once the import was published (or right away when the import
+   * changed nothing that needed publishing): the other half of the merge base (lib/import-merge.ts).
+   */
+  target?: ScriptImportTargetSnapshot | null
+  /**
+   * Set while the import is pending, when only some of its drafts were published or discarded (selective
+   * publish / discard): once its last drafts go, an import that went out in part is settled as published,
+   * never forgotten, and one that lost drafts to a discard takes this editor's published copy as its target.
+   */
+  partial?: { published?: boolean; discarded?: boolean }
+  /**
+   * The drafts and queued deletions the import itself wrote (draft origin "import"), by the ids the pending
+   * draft queue uses. Set while it is pending, so that a selective publish or discard only counts as taking
+   * part of the import when it takes some of these: other drafts of the script are this editor's own.
+   * Missing on records from before it was kept: every draft of the script counts then.
+   */
+  rows?: ScriptImportRows
+}
+
+export type ScriptImportRows = {
+  scriptDraftIds: string[]
+  screenDraftIds: string[]
+  diagnosisDraftIds: string[]
+  problemDraftIds: string[]
+  pendingDeletionIds: number[]
+}
+
+export type ScriptImportTargetSnapshot = {
+  capturedAt: string
+  script: Record<string, any>
+  screens: Record<string, any>[]
+  diagnoses: Record<string, any>[]
+  problems: Record<string, any>[]
 }
 
 export const scriptImportSources = pgTable(

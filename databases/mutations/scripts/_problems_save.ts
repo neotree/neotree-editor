@@ -11,6 +11,7 @@ import { removeHexCharacters } from '../../utils'
 import type { DraftOrigin } from './_screens_save';
 import { assertDraftOwner } from "@/lib/server/draft-owner";
 import { queueContentWrite } from "@/lib/server/content-write-lock";
+import { throwIfImportCancelled } from "@/lib/server/import-cancellation";
 import { describeError } from '@/lib/server/db-errors';
 
 export type SaveProblemsData = Partial<ProblemType> & {
@@ -42,6 +43,8 @@ async function _saveProblemsNow({ data, broadcastAction, syncSilently, userId, c
         await assertDraftOwner(userId);
         let index = 0;
         for (const { problemId: itemProblemId, baseRevision: _baseRevision, revision: _revision, ...item } of data) {
+            // an import stopped by its watchdog (outside the per-item catch, so it ends the save)
+            throwIfImportCancelled();
             try {
                 index++;
 
@@ -165,5 +168,22 @@ async function _saveProblemsNow({ data, broadcastAction, syncSilently, userId, c
 
 /** Queued behind this editor's other content writers (lib/server/content-write-lock.ts), unless inside a caller's transaction. */
 export async function _saveProblems(...args: Parameters<typeof _saveProblemsNow>): ReturnType<typeof _saveProblemsNow> {
-    return queueContentWrite('a problem save', args[0] as any, () => _saveProblemsNow(...args));
+    return queueContentWrite('a problem save', args[0] as any, async () => {
+        // A linked script's CDS-suggested list is kept identical to its linked lists (NEOAPP-1606).
+        const { withLinkedOptionListSync, cdsMemberPicker } = await import('@/databases/mutations/linked-option-lists');
+        // only the linked lists of the scripts these rows belong to
+        const rows = args[0].data || [];
+        const pick = cdsMemberPicker('cds_problems', {
+            scriptIds: rows.map((row) => row.scriptId),
+            rowIds: rows.filter((row) => !row.scriptId && row.problemId).map((row) => `${row.problemId}`),
+            unknownRows: rows.some((row) => !row.scriptId && !row.problemId),
+            client: args[0].client,
+        });
+        return withLinkedOptionListSync({
+            draftOrigin: args[0].draftOrigin,
+            userId: args[0].userId || undefined,
+            client: args[0].client,
+            pick,
+        }, () => _saveProblemsNow(...args));
+    });
 }
