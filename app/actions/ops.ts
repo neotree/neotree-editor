@@ -24,7 +24,10 @@ import * as dataKeysMutations from "@/databases/mutations/data-keys"
 import * as dataKeysQueries from "@/databases/queries/data-keys"
 import { _getEditorInfo, type GetEditorInfoResults } from "@/databases/queries/editor-info"
 import { _saveChangeLog } from "@/databases/mutations/changelogs/_save-change-log"
-import { _getLinkedOptionListsStatus as getLinkedOptionListsStatus } from "@/databases/mutations/linked-option-lists"
+import {
+  _findLinkedListsSplitBySelection as findLinkedListsSplitBySelection,
+  _getLinkedOptionListsStatus as getLinkedOptionListsStatus,
+} from "@/databases/mutations/linked-option-lists"
 import { buildReleasePublishChangeLog } from "@/databases/mutations/changelogs"
 import { getScriptsWithConditionErrors, getScriptsWithFieldKeyCollisions, recomputeScriptsConditionErrors } from "./scripts"
 import { describeFieldKeyCollisionCounts } from "@/lib/field-key-collisions"
@@ -1629,6 +1632,14 @@ export async function publishData({
       }
       if (lines.length) {
         results.warnings = [...(results.warnings || []), "Linked option lists need attention (see Data keys → Linked lists):", ...lines]
+      }
+      // The check above reads the lists with their drafts. Publishing a selection can send one linked list's
+      // changes without the others', so the app gets lists that don't match even though the editor shows them matching.
+      if (selection) {
+        const split = await findLinkedListsSplitBySelection(selection)
+        if (split.length) {
+          results.warnings = [...(results.warnings || []), "Linked option lists this publish only sends in part (select their other changes too, or publish them next):", ...split]
+        }
       }
     } catch (e: any) {
       logger.error("publishData linked option lists check ERROR", e.message)

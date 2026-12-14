@@ -10,14 +10,19 @@ import { and, eq, isNull, or, sql } from "drizzle-orm"
 import db from "@/databases/pg/drizzle"
 import type { DbOrTransaction } from "@/databases/pg/db-client"
 import {
+  dataKeysDrafts,
+  diagnosesDrafts,
   linkedOptionLists,
   pendingDeletion,
+  problemsDrafts,
+  screensDrafts,
   scripts,
   scriptsDrafts,
   users,
   type LinkedOptionListMember,
 } from "@/databases/pg/schema"
 import logger from "@/lib/logger"
+import type { DraftSelection } from "@/lib/draft-selection"
 import {
   applyOptionDiffToItems,
   applyOptionListDiff,
@@ -521,3 +526,60 @@ export async function _getLinkedOptionListsStatus(client: DbOrTransaction = db, 
   }
   return result
 }
+
+/**
+ * Publishing a selection (NEOAPP-1608) can take the queued changes of one linked list and leave those of the
+ * lists it is linked with: the app then gets lists that don't match, while the editor (drafts included) shows
+ * them matching. One line per group where that happens; empty when nothing is split.
+ */
+export async function _findLinkedListsSplitBySelection(selection: DraftSelection, client: DbOrTransaction = db): Promise<string[]> {
+  const groups = (await _getLinkedOptionListGroups(client)).filter((group) => group.members.length > 1)
+  if (!groups.length) return []
+
+  // For each list: whether it has queued changes, and whether any of them are in the selection.
+  const queuedFor = async (member: LinkedOptionListMember): Promise<{ queued: boolean; selected: boolean }> => {
+    const result = (ids: (string | number)[], selectedIds: (string | number)[]) => ({
+      queued: ids.length > 0,
+      selected: ids.some((id) => selectedIds.includes(id)),
+    })
+    switch (member.kind) {
+      case "data_key": {
+        const rows = await client.select({ id: dataKeysDrafts.uuid }).from(dataKeysDrafts).where(eq(dataKeysDrafts.uniqueKey, member.dataKeyId))
+        return result(rows.map((r) => r.id), selection.dataKeyDraftUuids)
+      }
+      case "screen_items":
+      case "field_items": {
+        const rows = await client.select({ id: screensDrafts.screenDraftId }).from(screensDrafts)
+          .where(or(eq(screensDrafts.screenId, member.screenId), eq(screensDrafts.screenDraftId, member.screenId)))
+        return result(rows.map((r) => r.id), selection.screenDraftIds)
+      }
+      case "cds_diagnoses":
+      case "cds_problems": {
+        const diagnoses = member.kind === "cds_diagnoses"
+        const drafts = diagnoses
+          ? await client.select({ id: diagnosesDrafts.diagnosisDraftId }).from(diagnosesDrafts)
+            .where(or(eq(diagnosesDrafts.scriptId, member.scriptId), eq(diagnosesDrafts.scriptDraftId, member.scriptId)))
+          : await client.select({ id: problemsDrafts.problemDraftId }).from(problemsDrafts)
+            .where(or(eq(problemsDrafts.scriptId, member.scriptId), eq(problemsDrafts.scriptDraftId, member.scriptId)))
+        const deletions = await client.select({ id: pendingDeletion.id }).from(pendingDeletion)
+          .where(diagnoses ? eq(pendingDeletion.diagnosisScriptId, member.scriptId) : eq(pendingDeletion.problemScriptId, member.scriptId))
+        const fromDrafts = result(drafts.map((r) => r.id), diagnoses ? selection.diagnosisDraftIds : selection.problemDraftIds)
+        const fromDeletions = result(deletions.map((r) => r.id), selection.pendingDeletionIds)
+        return { queued: fromDrafts.queued || fromDeletions.queued, selected: fromDrafts.selected || fromDeletions.selected }
+      }
+    }
+  }
+
+  const lines: string[] = []
+  for (const group of groups) {
+    const states = await Promise.all(group.members.map(async (member) => ({ member, ...(await queuedFor(member)) })))
+    const going = states.filter((state) => state.selected)
+    const staying = states.filter((state) => state.queued && !state.selected)
+    if (!going.length || !staying.length) continue
+    const title = async (member: LinkedOptionListMember) => (await _readLinkedList(member, client)).title
+    const names = async (list: typeof states) => (await Promise.all(list.map((state) => title(state.member)))).map((t) => `"${t}"`).join(", ")
+    lines.push(`• "${group.name}": changes to ${await names(going)} go out in this publish, but those queued for ${await names(staying)} don't, so the lists won't match in the app until they are published too`)
+  }
+  return lines
+}
+

@@ -148,6 +148,10 @@ assert.match(dataKeySave, /if \(params\.dryRun \|\| params\.syncLinkedLists === 
 const merge = read("databases/mutations/data-keys/_merge.ts")
 assert.equal((merge.match(/syncLinkedLists: false/g) || []).length, 2, "both key saves of a merge skip the linked lists")
 
+// Publishing a selection that sends only part of a linked group says so.
+assert.match(engine, /export async function _findLinkedListsSplitBySelection\(/)
+assert.match(ops, /if \(selection\) \{\s+const split = await findLinkedListsSplitBySelection\(selection\)/)
+
 // A notice only reads the groups it is about; a group needs two lists.
 const actions = read("app/actions/linked-option-lists.ts")
 assert.match(actions, /_getLinkedOptionListsStatus\(undefined, groups\.map\(\(g\) => g\.groupId\)\)/)
