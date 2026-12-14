@@ -1,4 +1,4 @@
-import { eq, inArray, isNotNull, or } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, or } from 'drizzle-orm';
 
 import db from '@/databases/pg/drizzle';
 import type { DbOrTransaction } from '@/databases/pg/db-client';
@@ -9,8 +9,11 @@ import {
     scriptImportSources,
     screensDrafts,
     scriptsDrafts,
+    scripts,
     type ScriptImportSnapshot,
+    type ScriptImportTargetSnapshot,
 } from '@/databases/pg/schema';
+import { _getDiagnoses, _getProblems, _getScreens } from '@/databases/queries/scripts';
 import logger from '@/lib/logger';
 import { describeError } from '@/lib/server/db-errors';
 
@@ -31,6 +34,41 @@ export async function _getScriptImportSource(targetScriptId: string, client?: Db
 export function getImportBase(row: ScriptImportSource | null): ScriptImportSnapshot | null {
     if (!row) return null;
     return row.pendingSnapshot || row.baseSnapshot || null;
+}
+
+/**
+ * This editor's copy of a script as an import left it, kept with that import's snapshot: the next import
+ * tells what changed here since by comparing with it, not with what the source had (the two differ
+ * wherever this editor kept its own value or never took the source's).
+ * `withDrafts`: an import that left drafts is captured with them (as the import reads its target), so
+ * edits made here before that import is published count as this editor's own, not as the import's.
+ */
+export async function captureTargetSnapshot(
+    scriptId: string,
+    client?: DbOrTransaction,
+    { withDrafts = false }: { withDrafts?: boolean } = {},
+): Promise<ScriptImportTargetSnapshot> {
+    const executor = client || db;
+    const [published, draft, screensRes, diagnosesRes, problemsRes] = await Promise.all([
+        executor.query.scripts.findFirst({ where: and(eq(scripts.scriptId, scriptId), isNull(scripts.deletedAt)) }),
+        withDrafts
+            ? executor.query.scriptsDrafts.findFirst({ where: eq(scriptsDrafts.scriptDraftId, scriptId), columns: { data: true } })
+            : Promise.resolve(undefined),
+        _getScreens({ scriptsIds: [scriptId], returnDraftsIfExist: withDrafts, client: executor }),
+        _getDiagnoses({ scriptsIds: [scriptId], returnDraftsIfExist: withDrafts, client: executor }),
+        _getProblems({ scriptsIds: [scriptId], returnDraftsIfExist: withDrafts, client: executor }),
+    ]);
+    const errors = [...(screensRes.errors || []), ...(diagnosesRes.errors || []), ...(problemsRes.errors || [])];
+    if (errors.length) throw new Error(errors.join(', '));
+    const script = (draft?.data || published) as Record<string, any> | undefined;
+    return {
+        capturedAt: new Date().toISOString(),
+        // the same shape the import reads the target script in (_getScripts adds isArchived)
+        script: (script ? { ...script, isArchived: script.archived } : {}) as Record<string, any>,
+        screens: screensRes.data as Record<string, any>[],
+        diagnoses: diagnosesRes.data as Record<string, any>[],
+        problems: problemsRes.data as Record<string, any>[],
+    };
 }
 
 /**
@@ -59,6 +97,9 @@ export async function _recordScriptImport({
 }) {
     const executor = client || db;
     const existing = await _getScriptImportSource(targetScriptId, executor);
+    // This editor's copy as the import left it is what the next import compares with: published when the
+    // import settled at once, with the import's drafts while it is pending (kept when they are published).
+    snapshot = { ...snapshot, target: await captureTargetSnapshot(targetScriptId, executor, { withDrafts: hasDrafts }) };
     const values = {
         sourceSiteId: sourceSiteId || null,
         sourceSiteLink: sourceSiteLink || null,
@@ -111,14 +152,31 @@ export async function _getScriptsWithDrafts(scriptIds: string[], client?: DbOrTr
 }
 
 /**
- * After a publish: an import whose drafts are now all published becomes the base for the next import.
+ * Scripts with an unsettled import that still have drafts. A publish reads this before it publishes, so
+ * that afterwards it can tell an import it published from one whose drafts went another way.
+ */
+export async function _getPendingImportScriptsWithDrafts(client?: DbOrTransaction) {
+    const executor = client || db;
+    const pending = await executor.select({ targetScriptId: scriptImportSources.targetScriptId })
+        .from(scriptImportSources)
+        .where(isNotNull(scriptImportSources.pendingSnapshot));
+    return _getScriptsWithDrafts(pending.map(p => p.targetScriptId), executor);
+}
+
+/**
+ * After a publish: an import whose drafts this publish published (none are left) becomes the base for the
+ * next import, with this editor's copy as that import left it. An import whose drafts were already gone before the
+ * publish (undone one by one) never went live, so it is forgotten, like a discarded one.
  * After a discard: an import whose drafts are all gone is forgotten (the previous base still applies).
  */
 export async function _settlePendingScriptImports({
     outcome,
+    withDraftsBeforePublish,
     client,
 }: {
     outcome: 'published' | 'discarded';
+    /** From _getPendingImportScriptsWithDrafts, read before publishing. Without it, every settled import is promoted. */
+    withDraftsBeforePublish?: Set<string>;
     client?: DbOrTransaction;
 }): Promise<{ success: boolean; errors?: string[]; promotedScriptIds?: string[] }> {
     const executor = client || db;
@@ -133,11 +191,17 @@ export async function _settlePendingScriptImports({
 
         for (const row of pending) {
             if (withDrafts.has(row.targetScriptId)) continue;
+            const published = outcome === 'published' &&
+                (!withDraftsBeforePublish || withDraftsBeforePublish.has(row.targetScriptId));
             await executor
                 .update(scriptImportSources)
-                .set(outcome === 'published'
+                .set(published
                     ? {
-                        baseSnapshot: row.pendingSnapshot,
+                        baseSnapshot: {
+                            ...row.pendingSnapshot!,
+                            // recorded with the import; a pending record from before that is captured now
+                            target: row.pendingSnapshot!.target || await captureTargetSnapshot(row.targetScriptId, executor),
+                        },
                         pendingSnapshot: null,
                         pendingByUserId: null,
                         sourceFingerprint: row.pendingSourceFingerprint,
@@ -147,7 +211,7 @@ export async function _settlePendingScriptImports({
                     }
                     : { pendingSnapshot: null, pendingByUserId: null, pendingSourceFingerprint: null })
                 .where(eq(scriptImportSources.id, row.id));
-            if (outcome === 'published') promotedScriptIds.push(row.targetScriptId);
+            if (published) promotedScriptIds.push(row.targetScriptId);
         }
         return { success: true, promotedScriptIds };
     } catch (e: any) {

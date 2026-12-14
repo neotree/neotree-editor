@@ -1734,6 +1734,25 @@ export type ScriptImportSnapshot = {
     diagnoses: Record<string, string>
     problems: Record<string, string>
   }
+  /**
+   * 2: `dataKeys` holds, for keys that existed here, the names and labels this editor ended up with (an
+   * import that only adds options keeps this editor's), and `target` is recorded when the import settles.
+   * Older snapshots may hold source values this editor never took, so they are not trusted for that.
+   */
+  version?: 2
+  /**
+   * This editor's own copy of the script once the import was published (or right away when the import
+   * changed nothing that needed publishing): the other half of the merge base (lib/import-merge.ts).
+   */
+  target?: ScriptImportTargetSnapshot | null
+}
+
+export type ScriptImportTargetSnapshot = {
+  capturedAt: string
+  script: Record<string, any>
+  screens: Record<string, any>[]
+  diagnoses: Record<string, any>[]
+  problems: Record<string, any>[]
 }
 
 export const scriptImportSources = pgTable(
