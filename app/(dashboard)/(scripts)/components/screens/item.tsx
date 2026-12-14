@@ -105,6 +105,8 @@ export function Item<P = {}>({
       checked: item?.checked || false,
       enterValueManually: item?.enterValueManually || false,
       enterValueManuallyLabel: item?.enterValueManuallyLabel || "",
+      min: item?.min || '',
+      max: item?.max || '',
       severity_order: item?.severity_order || "",
       summary: item?.summary || "",
       key: item?.key || "",
@@ -279,6 +281,23 @@ export function Item<P = {}>({
       </>
     )
   }
+
+  const { hasMinMaxFields, maxLabel, minLabel, } = useMemo(() => {
+    const hasMinMaxFields = enterValueManually;
+    let minLabel = 'Min';
+    let maxLabel = 'Max';
+
+    if (enterValueManually) {
+      minLabel = 'Min characters (optional)';
+      maxLabel = 'Max characters (optional)';
+    }
+
+    return {
+      hasMinMaxFields,
+      minLabel,
+      maxLabel,
+    };
+  }, [enterValueManually]);
 
   return (
     <>
@@ -623,9 +642,11 @@ export function Item<P = {}>({
                             id="enterValueManually"
                             checked={enterValueManually}
                             disabled={disabled}
-                            onCheckedChange={(checked) =>
-                              setValue("enterValueManually", checked, { shouldDirty: true })
-                            }
+                            onCheckedChange={(checked) => {
+                              setValue("enterValueManually", checked, { shouldDirty: true });
+                              setValue('min', checked === item?.enterValueManually ? (item.min || '') : '');
+                              setValue('max', checked === item?.enterValueManually ? (item.max || '') : '');
+                            }}
                           />
                           <Label secondary htmlFor="enterValueManually">
                             Enter value manually if selected
@@ -659,6 +680,25 @@ export function Item<P = {}>({
                         )}
 
                       </>
+                    )}
+
+                    {hasMinMaxFields && (
+                      <div className="flex flex-col gap-y-2 md:flex-row md:gap-x-2">
+                        <div className="md:flex-1">
+                          <Label htmlFor="min">{minLabel}</Label>
+                          <Input
+                            {...register("min", { disabled, pattern: /^\d+$/ })}
+                            name="min"
+                          />
+                        </div>
+                        <div className="md:flex-1">
+                          <Label htmlFor="max">{maxLabel}</Label>
+                          <Input
+                            {...register("max", { disabled, pattern: /^\d+$/ })}
+                            name="max"
+                          />
+                        </div>
+                      </div>
                     )}
 
                     {isEdlizSummaryScreen && (

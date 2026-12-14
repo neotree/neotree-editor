@@ -1,11 +1,6 @@
-import axios, { AxiosInstance } from "axios";
-
-import { getSiteAxiosClient } from '@/lib/axios';
-import { REMOTE_EDITOR_TIMEOUT_MS } from '@/lib/remote-timeout';
-import { UploadFileFromSiteResponse } from "@/app/actions/files";
 import { FileReference } from "@/types";
 import { isValidUrl, getUploadUrl } from "@/lib/urls";
-import { _getSites } from "@/databases/queries/sites";
+import { copyFileFromSite, withoutTrailingSlashes } from "@/lib/server/file-from-site";
 import type { DiagnosisType, ProblemType, ScreenType, ScriptType, } from "@/databases/queries/scripts";
 
 export function parseFileReferences({
@@ -137,43 +132,23 @@ export function parseFileReferences({
     };
 }
 
-export async function uploadReferencedFileIfMissing(file: FileReference, siteUrl?: string) {
-    let axiosClient = axios.create({
-        baseURL: process.env.NEXT_PUBLIC_APP_URL,
-        timeout: REMOTE_EDITOR_TIMEOUT_MS,
-    });
-
-    if (siteUrl) {
-        const { data, errors, } = await _getSites({ links: [siteUrl], });
-        if (errors?.length) throw new Error(errors.join(', '));
-        if (!data[0]) throw new Error(`Failed to download images. Site (${siteUrl}) not found.`);
-        axiosClient = await getSiteAxiosClient({
-            baseURL: siteUrl,
-            apiKey: data[0].apiKey,
-        });
-    }
-
-    siteUrl = process.env.NEXT_PUBLIC_APP_URL;
-
-    let fileSiteURL = file.data.split('/').filter((_, i) => i < 3).join('/');
+export async function uploadReferencedFileIfMissing(file: FileReference) {
+    const ownSiteUrl = withoutTrailingSlashes(`${process.env.NEXT_PUBLIC_APP_URL || ''}`);
+    const fileSiteURL = file.data.split('/').filter((_, i) => i < 3).join('/');
 
     let _errors: string[] = [];
     let uploaded = false;
 
-    if ((fileSiteURL !== siteUrl) && isValidUrl(fileSiteURL) && file.fileId) {
-        const res = await axiosClient.post<UploadFileFromSiteResponse>('/api/files/upload/from-site', {
-            siteURL: fileSiteURL,
-            fileId: file.fileId,
-        });
+    if ((fileSiteURL !== ownSiteUrl) && isValidUrl(fileSiteURL) && file.fileId) {
+        // Copied into this editor, here. This used to be an unauthenticated HTTP call to this editor's own public
+        // address (one round trip through the proxy per image, and broken whenever that address was not reachable
+        // from the server itself). Only from one of this editor's registered sites (see copyFileFromSite).
+        const res = await copyFileFromSite({ siteURL: fileSiteURL, fileId: file.fileId, });
 
-        const { errors, data } = res.data;
+        if (res.errors?.length) _errors = res.errors;
 
-        if (errors?.length) {
-            _errors = errors;
-        }
-
-        if (data) {
-            file.data = data.fileURL;
+        if (res.data) {
+            file.data = res.data.fileURL;
             uploaded = true;
         }
     }

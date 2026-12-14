@@ -324,6 +324,9 @@ export function ScriptsTable(props: Props) {
                     columns={[
                         {
                             name: 'Position',
+                            columnRenderer() {
+                                return <span>{''}</span>;
+                            },
                             cellRenderer({ rowIndex }) {
                                 return rowIndex + 1;
                             },
@@ -384,6 +387,9 @@ export function ScriptsTable(props: Props) {
                         },
                         {
                             name: 'Hospital',
+                            columnRenderer(col) {
+                                return <div className="text-left min-w-55">{col}</div>;
+                            },
                             cellRenderer({ rowIndex }) {
                                 const s = scriptsArr[rowIndex];
                                 if (!s) return null;
@@ -412,18 +418,24 @@ export function ScriptsTable(props: Props) {
                         },
                         {
                             name: 'Created date',
+                            columnRenderer(col) {
+                                return <div className="text-left min-w-30">{col}</div>;
+                            },
                             cellRenderer({ rowIndex, }) {
                                 const s = scriptsArr[rowIndex];
                                 if (!s) return null;
-                                return <span className="text-xs">{moment(s.createdAt).format('DD MMM YYYY HH:mm')}</span>;
+                                return <span>{moment(s.createdAt).format('DD MMM YYYY HH:mm')}</span>;
                             },
                         },
                         {
                             name: 'Last modified date',
+                            columnRenderer(col) {
+                                return <div className="text-left min-w-30">{col}</div>;
+                            },
                             cellRenderer({ rowIndex, }) {
                                 const s = scriptsArr[rowIndex];
                                 if (!s) return null;
-                                return <span className="text-xs">{moment(s.updatedAt).format('DD MMM YYYY HH:mm')}</span>;
+                                return <span>{moment(s.updatedAt).format('DD MMM YYYY HH:mm')}</span>;
                             },
                         },
                         {

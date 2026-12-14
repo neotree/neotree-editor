@@ -115,10 +115,18 @@ export async function _deleteReferencedDataKeyOptions({
              */
             // scriptId -> replacements that landed there (for the conditions sync).
             const appliedReplacementsByScript = new Map<string, Set<UnlinkReplacementDataKey>>();
+            // Only replacements in entities that are actually written count: a skipped entity
+            // (another user's draft) still shows the old option, so its conditions keep naming it.
+            const commitApplied = (scriptId: string, applied: Set<UnlinkReplacementDataKey>) => {
+                if (!scriptId || !applied.size) return;
+                const forScript = appliedReplacementsByScript.get(scriptId) || new Set();
+                applied.forEach((replacement) => forScript.add(replacement));
+                appliedReplacementsByScript.set(scriptId, forScript);
+            };
 
             const syncOwnedItems = <T extends { keyId?: string | null }>(
                 referencesDeletedKey: (keyId?: string | null) => boolean,
-                scriptId: string,
+                applied: Set<UnlinkReplacementDataKey>,
                 items: T[],
                 rebuildItem: (item: T, replacement: UnlinkReplacementDataKey) => T,
                 onChange: () => void,
@@ -131,14 +139,15 @@ export async function _deleteReferencedDataKeyOptions({
                         onChange();
 
                         const replacement = scope?.replacements?.[`${item.keyId || ''}`.trim()];
-                        if (!replacement || presentKeyIds.has(replacement.uniqueKey)) return null;
+                        if (!replacement) return null;
+
+                        // Replaced, or merged into the replacement the collection already shows:
+                        // either way the option's value is now the replacement's, so conditions
+                        // naming the old option ($Parent = 'Old', $Old) must follow it.
+                        applied.add(replacement);
+                        if (presentKeyIds.has(replacement.uniqueKey)) return null;
 
                         presentKeyIds.add(replacement.uniqueKey);
-                        if (scriptId) {
-                            const applied = appliedReplacementsByScript.get(scriptId) || new Set();
-                            applied.add(replacement);
-                            appliedReplacementsByScript.set(scriptId, applied);
-                        }
                         return rebuildItem(item, replacement);
                     })
                     .filter((item): item is T => !!item);
@@ -186,12 +195,13 @@ export async function _deleteReferencedDataKeyOptions({
                     const referencesDeletedKey = referencesDeletedKeyIn(screenScriptId);
                     let changed = false;
                     const markChanged = () => { changed = true; };
+                    const applied = new Set<UnlinkReplacementDataKey>();
 
                     const items = !isOwnedByScope(screen?.keyId)
                         ? (screen?.items || [])
                         : syncOwnedItems(
                             referencesDeletedKey,
-                            screenScriptId,
+                            applied,
                             screen?.items || [],
                             (item, replacement) => ({
                                 ...item,
@@ -229,7 +239,7 @@ export async function _deleteReferencedDataKeyOptions({
                                     ? (field.items || [])
                                     : syncOwnedItems(
                                         referencesDeletedKey,
-                                        screenScriptId,
+                                        applied,
                                         field.items || [],
                                         (item, replacement) => ({
                                             ...item,
@@ -248,6 +258,7 @@ export async function _deleteReferencedDataKeyOptions({
                     ], markChanged);
 
                     if (!changed || !writable(d, screen?.title || screen?.label || d.refId)) return null;
+                    commitApplied(screenScriptId, applied);
                     return { ...clearedScreen, items, fields };
                 })
                 .filter((screen): screen is NonNullable<typeof screen> => !!screen);
@@ -276,16 +287,18 @@ export async function _deleteReferencedDataKeyOptions({
                         const referencesDeletedKey = referencesDeletedKeyIn(getEntityScriptId(diagnosis as any));
                         let changed = false;
                         const markChanged = () => { changed = true; };
+                        const applied = new Set<UnlinkReplacementDataKey>();
 
                         // Replaced like an option (a merge's match, an unlink's replacement), or removed.
                         const ownsSymptoms = isOwnedByScope(diagnosis?.keyId);
                         const symptoms = !ownsSymptoms
                             ? (diagnosis?.symptoms || [])
-                            : syncOwnedItems(referencesDeletedKey, getEntityScriptId(diagnosis as any), diagnosis?.symptoms || [], rebuildSymptom, markChanged);
+                            : syncOwnedItems(referencesDeletedKey, applied, diagnosis?.symptoms || [], rebuildSymptom, markChanged);
 
                         const clearedDiagnosis = scope ? diagnosis : clearScalarRefs(referencesDeletedKey, diagnosis, [{ id: 'keyId' }], markChanged);
 
                         if (!changed || !writable(d, (diagnosis as any)?.name || d.refId)) return null;
+                        commitApplied(getEntityScriptId(diagnosis as any), applied);
                         return { ...clearedDiagnosis, symptoms };
                     })
                     .filter((diagnosis): diagnosis is NonNullable<typeof diagnosis> => !!diagnosis);
@@ -307,15 +320,17 @@ export async function _deleteReferencedDataKeyOptions({
                         const referencesDeletedKey = referencesDeletedKeyIn(getEntityScriptId(problem as any));
                         let changed = false;
                         const markChanged = () => { changed = true; };
+                        const applied = new Set<UnlinkReplacementDataKey>();
 
                         const ownsSymptoms = isOwnedByScope(problem?.keyId);
                         const symptoms = !ownsSymptoms
                             ? (problem?.symptoms || [])
-                            : syncOwnedItems(referencesDeletedKey, getEntityScriptId(problem as any), problem?.symptoms || [], rebuildSymptom, markChanged);
+                            : syncOwnedItems(referencesDeletedKey, applied, problem?.symptoms || [], rebuildSymptom, markChanged);
 
                         const clearedProblem = scope ? problem : clearScalarRefs(referencesDeletedKey, problem, [{ id: 'keyId' }], markChanged);
 
                         if (!changed || !writable(d, (problem as any)?.name || d.refId)) return null;
+                        commitApplied(getEntityScriptId(problem as any), applied);
                         return { ...clearedProblem, symptoms };
                     })
                     .filter((problem): problem is NonNullable<typeof problem> => !!problem);

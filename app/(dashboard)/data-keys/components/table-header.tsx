@@ -1,6 +1,6 @@
 'use client';
 
-import { HistoryIcon, PlusIcon } from 'lucide-react';
+import { HistoryIcon, PlusIcon, Link2Icon } from 'lucide-react';
 import Link from 'next/link';
 
 import { Button } from '@/components/ui/button';
@@ -110,6 +110,7 @@ export function DataKeysTableHeader() {
                                         <SelectLabel>Links</SelectLabel>
                                         <SelectItem value="parentKeys">Parent keys</SelectItem>
                                         <SelectItem value="childKeys">Child keys</SelectItem>
+                                        <SelectItem value="standaloneOptions">Standalone options</SelectItem>
                                     </SelectGroup>
 
                                     <SelectSeparator />
@@ -160,6 +161,13 @@ export function DataKeysTableHeader() {
                         </Button>
 
                         {isSuperUser && <DuplicatesButton />}
+
+                        <Button asChild variant="outline" className="w-auto h-auto">
+                            <Link href="/data-keys/linked-lists">
+                                <Link2Icon className="size-4 mr-2" />
+                                Linked lists
+                            </Link>
+                        </Button>
 
                         {isSuperUser && (
                             <Button asChild variant="outline" className="w-auto h-auto">

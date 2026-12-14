@@ -3,14 +3,12 @@
 import { v4 as uuidv4 } from "uuid";
 
 import { _saveFile, SaveFileOptions } from "@/databases/mutations/files";
-import { _getFileByFileId, _getFiles, _getFullFileByFileId, _getReferencedFiles } from "@/databases/queries/files";
+import { _getFiles, _getReferencedFiles } from "@/databases/queries/files";
 import logger from "@/lib/logger";
 import { parseJSON } from "@/lib/parse-json";
 import { parseNumber } from "@/lib/parseNumber";
 import { isAllowed } from "./is-allowed";
-import { getSiteAxiosClient } from "@/lib/axios";
-import queryString from "query-string";
-import { _getSites } from "@/databases/queries/sites";
+import { copyFileFromSite, type CopyFileFromSiteResult } from "@/lib/server/file-from-site";
 
 export const getFiles: typeof _getFiles = _getFiles;
 
@@ -69,78 +67,23 @@ export async function uploadFile(
     }
 }
 
-export type UploadFileFromSiteResponse = { 
-    data: null | { 
-        fileURL: string; 
-        fileId: string; 
-    }; 
-    errors?: string[];
-};
+export type UploadFileFromSiteResponse = CopyFileFromSiteResult;
 
 export type UploadloadFileFromSiteParams = { 
     siteURL: string; 
-    siteApiKey: string;
+    siteApiKey?: string;
     fileId: string; 
 };
 
+/** Copy a file from one of this editor's sites. A server action, so it is reachable from outside: checked. */
 export async function uploadFileFromSite({
     fileId,
     siteURL,
 }: UploadloadFileFromSiteParams): Promise<UploadFileFromSiteResponse> {
     try {
-        const sites = await _getSites({ links: [siteURL], });
-
-        if (sites.errors) throw new Error(sites.errors.join(', '));
-
-        const { data: [site] } = sites;
-
-        if (!site) throw new Error(`Site (${siteURL}) was not found!`);
-
-        const axios = await getSiteAxiosClient({ baseURL: site.link, apiKey: site.apiKey, });
-
-        const fileExists = await _getFileByFileId(fileId);
-
-        if (fileExists.errors) throw new Error(fileExists.errors.join(', '));
-
-        if (fileExists?.data) {
-            let q = queryString.stringify({ ...fileExists.data.metadata });
-            q = !q ? '' : `?${q}`;
-            return {
-                data: {
-                    fileId,
-                    fileURL: [process.env.NEXT_PUBLIC_APP_URL, `/files/${fileId}${q}`].join(''),
-                },
-            };
-        }
-
-        const downloadedFileRes = await axios.get<Awaited<ReturnType<typeof _getFullFileByFileId>>>(`/api/files/${fileId}/download`);
-        const downloadedFile = downloadedFileRes.data;
-
-        if (downloadedFile.errors) throw new Error(downloadedFile.errors.join(', '));
-
-        if (!downloadedFile.data) return { errors: ['File not found'], data: null, };
-
-        await _saveFile(
-            {
-                fileId,
-                data: downloadedFile.data.data,
-                filename: downloadedFile.data.filename,
-                size: downloadedFile.data.size,
-                contentType: downloadedFile.data.contentType,
-                metadata: { ...(downloadedFile.data.metadata as object) },
-            },
-        );
-        let q = queryString.stringify({ ...(downloadedFile.data.metadata as object) });
-        q = !q ? '' : `?${q}`;
-
-        return {
-            data: {
-                fileId,
-                fileURL: [site.link, `/files/${fileId}${q}`].join(''),
-            },
-        };
-    } catch(e: any) {
-        logger.error('downloadFileFromSite ERROR', e.message);
+        await isAllowed(['upload_files']);
+    } catch (e: any) {
         return { data: null, errors: [e.message], };
     }
+    return copyFileFromSite({ fileId, siteURL, });
 }

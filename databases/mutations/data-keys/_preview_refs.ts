@@ -69,6 +69,7 @@ export async function _previewDataKeysRefsImpact({
                     matchedByLegacyName: 0,
                     matchedByLegacyLabel: 0,
                     ambiguousLegacySkips: 0,
+                    relinkedNuidFields: 0,
                 },
                 affected: {
                     scripts: [],

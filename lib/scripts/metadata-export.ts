@@ -254,47 +254,67 @@ const SHEET_NAME_MAX_LENGTH = 31;
  * Sheet names are `<prefix><script title>` cut to Excel's 31 character limit,
  * exactly as the single-script export has always named them. Names are only
  * altered when the xlsx writer would otherwise throw: characters Excel rejects
- * (: \\ / ? * [ ]) become spaces, and a name already taken in the workbook
- * (e.g. two long titles truncated to the same text) gets a " (2)" style suffix.
+ * (: \\ / ? * [ ]) become spaces, trailing apostrophes are dropped, and a name
+ * already taken in the workbook gets a " (2)" style suffix. Excel compares
+ * sheet names ignoring case, so "Screens - test" and "Screens - Test" count as
+ * the same name (e.g. two scripts titled "test" and "Test").
  */
 function sheetName(name: string, used: Set<string>) {
-    const base = name.replace(/[:\\/?*[\]]/g, " ").substring(0, SHEET_NAME_MAX_LENGTH);
+    const fit = (text: string) => text.substring(0, SHEET_NAME_MAX_LENGTH).replace(/'+$/, "");
+    const base = fit(name.replace(/[:\\/?*[\]]/g, " "));
 
     let candidate = base;
     let counter = 2;
-    while (used.has(candidate)) {
+    while (used.has(candidate.toLowerCase())) {
         const suffix = ` (${counter++})`;
-        candidate = `${base.substring(0, SHEET_NAME_MAX_LENGTH - suffix.length)}${suffix}`;
+        candidate = `${fit(base.substring(0, SHEET_NAME_MAX_LENGTH - suffix.length))}${suffix}`;
     }
 
-    used.add(candidate);
+    used.add(candidate.toLowerCase());
     return candidate;
 }
 
 /**
- * Lays out the worksheets for a metadata export of one or more scripts, in the
- * same order the single-script export uses: every script's screens sheet,
- * followed by every script's diagnoses sheet, then every script's problems sheet.
+ * Groups scripts by site (hospital) so a batch export keeps each site's scripts
+ * together. Sites appear in the order of their first script, scripts keep their
+ * existing order within a site, and scripts without a site come last.
+ */
+export function orderScriptsMetadataBySite<T extends Pick<ScriptMetadata, "hospitalName">>(data: T[]): T[] {
+    const groups = new Map<string, T[]>();
+    const withoutSite: T[] = [];
+
+    data.forEach((script) => {
+        // Hospital names are unique as stored, so the exact name identifies the site.
+        const site = script.hospitalName || "";
+        if (!site) {
+            withoutSite.push(script);
+            return;
+        }
+        if (!groups.has(site)) groups.set(site, []);
+        groups.get(site)!.push(script);
+    });
+
+    return [...Array.from(groups.values()).flat(), ...withoutSite];
+}
+
+/**
+ * Lays out the worksheets for a metadata export of one or more scripts. Scripts
+ * are grouped by site, and each script's sheets stay together in the order the
+ * single-script export uses: screens, then diagnoses, then problems.
  */
 export function buildScriptsMetadataWorkbookSheets(data: ScriptMetadata[]): MetadataWorkbookSheet[] {
     const used = new Set<string>();
     const sheets: MetadataWorkbookSheet[] = [];
 
-    data.forEach((script) => {
+    orderScriptsMetadataBySite(data).forEach((script) => {
         sheets.push({
             name: sheetName(`Screens - ${script.title || ""}`, used),
             rows: buildScriptScreenMetadataRows(script),
         });
-    });
-
-    data.forEach((script) => {
         sheets.push({
             name: sheetName(`Diagnoses - ${script.title || ""}`, used),
             rows: buildScriptDiagnosisMetadataRows(script),
         });
-    });
-
-    data.forEach((script) => {
         sheets.push({
             name: sheetName(`Problems - ${script.title || ""}`, used),
             rows: buildScriptProblemMetadataRows(script),
