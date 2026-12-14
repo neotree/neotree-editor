@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import axios from "axios"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
@@ -34,8 +34,19 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Label } from "@/components/ui/label"
 import { pendingChangesAPI } from "@/lib/indexed-db"
 import type { DataKeyIntegrityPublishDetails } from "@/lib/data-key-integrity"
-import { isDataKeyIntegrityPublishDetails, isConfidentialDowngradeDetails, isNuidSearchPublishDetails, type NuidSearchPublishDetails } from "@/lib/publish-data"
+import {
+  isDataKeyIntegrityPublishDetails,
+  isConfidentialDowngradeDetails,
+  isNuidSearchPublishDetails,
+  type NuidSearchPublishDetails,
+  isDataContractPublishDetails,
+} from "@/lib/publish-data"
 import { NuidRelinkDialog } from "./nuid-relink-dialog"
+import type { DataContractWarning } from "@/lib/data-contract"
+import { dataContractAlert } from "@/components/data-contract-alert"
+import { SafeHtml } from "@/components/safe-html"
+import { FiAlertTriangle } from "react-icons/fi"
+import { cn } from "@/lib/utils"
 import { getDataKeyIntegrityRulesHref } from "@/lib/data-key-integrity-rules"
 import type { PendingDraftQueueEntry } from "@/app/actions/ops"
 
@@ -68,6 +79,8 @@ async function clearSelectedPendingChanges(entries: PendingDraftQueueEntry[]) {
     for (const id of ids) await pendingChangesAPI.clearEntityChanges(id, entityType)
   }
 }
+
+type PublishOverrides = { allowConfidentialDowngrade?: boolean; allowDataContractChanges?: boolean }
 
 const scopeOptions = [
   { label: "my changes only", value: "0" },
@@ -115,6 +128,11 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
   const [confidentialDowngradeModalOpen, setConfidentialDowngradeModalOpen] = useState(false)
 
   const [nuidSearchDetails, setNuidSearchDetails] = useState<NuidSearchPublishDetails | null>(null)
+
+  // Publish stops when it changes data devices already collect; the publisher can cancel, discard or confirm.
+  const [dataContractWarning, setDataContractWarning] = useState<DataContractWarning | null>(null)
+  // What the publisher already confirmed in this publish, kept when retrying after another check stops it.
+  const acceptedOverrides = useRef<PublishOverrides>({})
 
   const { publishData: _publishData, discardDrafts: _discardDrafts, authenticatedUser } = useAppContext()
   const isCreatingDataKey = pathname === "/data-keys/new"
@@ -166,7 +184,9 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
     setNuidSearchDetails(null)
   }, [pathname, closePublishBlockingModal, closeConfidentialDowngradeModal])
 
-  const publishData = useCallback(async (overrides?: { allowConfidentialDowngrade?: boolean }) => {
+  const publishData = useCallback(async (overrides?: PublishOverrides) => {
+    // A new publish starts with nothing confirmed; a retry keeps what was already confirmed.
+    acceptedOverrides.current = overrides ? { ...acceptedOverrides.current, ...overrides } : {}
     try {
       setLoading(true)
 
@@ -176,7 +196,7 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
       const response = await axios.post("/api/ops/publish-data", {
         scope: requestScope,
         entryIds: selectedEntries?.map((entry) => entry.id),
-        ...overrides,
+        ...acceptedOverrides.current,
       } satisfies Parameters<typeof _publishData>[0])
       const res = response.data as Awaited<ReturnType<typeof _publishData>>
 
@@ -188,7 +208,9 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
           ? res.blockingDetails
           : null
 
-        if (confidentialDowngradeDetails) {
+        if (isDataContractPublishDetails(res.blockingDetails)) {
+          setDataContractWarning(res.blockingDetails.dataContract)
+        } else if (confidentialDowngradeDetails) {
           setConfidentialDowngradeKeys(confidentialDowngradeDetails.confidentialDowngrades)
           setConfidentialDowngradeErrors(res.errors)
           setConfidentialDowngradeModalOpen(true)
@@ -520,6 +542,64 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {!!dataContractWarning &&
+        (() => {
+          const breaking = dataContractWarning.breaking.length > 0
+          const { title, message } = dataContractAlert(dataContractWarning, [], { publishing: true })
+          return (
+            <AlertDialog
+              open
+              onOpenChange={(open) => {
+                if (!open) setDataContractWarning(null)
+              }}
+            >
+              <AlertDialogContent className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+                <AlertDialogHeader className="shrink-0 border-b border-border px-6 py-4">
+                  <AlertDialogTitle
+                    className={cn(breaking ? "text-red-600 dark:text-red-400" : "text-amber-600 dark:text-amber-400")}
+                  >
+                    {title}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription className="sr-only">
+                    Changes to data that devices already collect
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4 flex gap-x-4">
+                  <FiAlertTriangle
+                    className={cn(
+                      "min-w-12 min-h-12 w-12 h-12",
+                      breaking ? "text-red-600 dark:text-red-400" : "text-amber-500 dark:text-amber-400",
+                    )}
+                  />
+                  <SafeHtml className="flex-1 whitespace-pre-line" html={message} />
+                </div>
+
+                <AlertDialogFooter className="shrink-0 border-t border-border px-6 py-3">
+                  <AlertDialogCancel onClick={() => setDataContractWarning(null)}>Cancel</AlertDialogCancel>
+                  <Button
+                    variant="destructive"
+                    onClick={() => {
+                      setDataContractWarning(null)
+                      discardDrafts()
+                    }}
+                  >
+                    Discard my changes
+                  </Button>
+                  <Button
+                    onClick={() => {
+                      setDataContractWarning(null)
+                      publishData({ allowDataContractChanges: true })
+                    }}
+                  >
+                    Publish anyway
+                  </Button>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )
+        })()}
 
       <Dialog
         onOpenChange={(open) => {

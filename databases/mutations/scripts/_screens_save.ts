@@ -1,3 +1,4 @@
+import type { DataContractWarning } from "@/lib/data-contract";
 import { desc, eq, inArray, Query } from 'drizzle-orm';
 import * as uuid from 'uuid';
 
@@ -25,6 +26,8 @@ export type SaveScreensResponse = {
     success: boolean; 
     errors?: string[]; 
     warnings?: string[];
+    /** Changes to data that devices already collect (see lib/data-contract). */
+    dataContract?: DataContractWarning;
     info?: { query?: Query; };
 };
 

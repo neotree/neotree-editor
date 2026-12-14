@@ -86,7 +86,7 @@ type AffectedEntity = {
 
 type AffectedUsage = {
     id: string;
-    kind: 'screen' | 'screen_item' | 'screen_field' | 'screen_field_item' | 'diagnosis' | 'diagnosis_symptom' | 'problem' | 'script_nuid_search_field';
+    kind: 'screen' | 'screen_item' | 'screen_field' | 'screen_field_item' | 'diagnosis' | 'diagnosis_symptom' | 'problem' | 'problem_symptom' | 'script_nuid_search_field';
     title: string;
     location: string;
     scriptId: string;
@@ -98,6 +98,7 @@ type AffectedUsage = {
     fieldIndex?: number;
     fieldItemIndex?: number;
     diagnosisSymptomIndex?: number;
+    problemSymptomIndex?: number;
 };
 
 export type UpdateDataKeysRefsResponse = {
@@ -415,6 +416,13 @@ export async function _updateDataKeysRefs({
                     .where(and(
                         isNull(diagnoses.deletedAt),
                         buildLikeClauses(sql`${diagnoses.symptoms}`, patternChunk),
+                    )),
+                executor
+                    .select({ scriptId: problems.scriptId })
+                    .from(problems)
+                    .where(and(
+                        isNull(problems.deletedAt),
+                        buildLikeClauses(sql`${problems.symptoms}`, patternChunk),
                     )),
                 executor
                     .select({ scriptId: scriptsTable.scriptId })
@@ -951,20 +959,54 @@ export async function _updateDataKeysRefs({
                 });
             }
 
+            // Problem symptoms reference keys directly, exactly like diagnosis symptoms.
+            let symptomsUpdated = false;
+            const relinkedSymptoms = new Set<number>();
+            const symptoms = dropRelinkCollisions((d.symptoms || []).map((item, symptomIndex) => {
+                const { dataKey: symptomDataKey, source: symptomMatchSource } = getUpdatedDataKey({
+                    uniqueKey: item.keyId,
+                    scriptId: d.scriptId,
+                });
+                trackMatchSource(symptomMatchSource);
+
+                if (symptomDataKey) {
+                    relinkedSymptoms.add(symptomIndex);
+                    addUsage({
+                        id: item?.symptomId || `${d.problemId}:symptom:${symptomIndex}`,
+                        kind: 'problem_symptom',
+                        title: item.name || item.key || `${symptomIndex + 1}`,
+                        location: d.name || d.key || d.problemId,
+                        scriptId: d.scriptId,
+                        scriptTitle: d.scriptTitle || undefined,
+                        problemId: d.problemId,
+                        problemSymptomIndex: symptomIndex,
+                    });
+                }
+                const syncedSymptom = syncDiagnosisReference(item, symptomDataKey);
+                if (syncedSymptom.changed) symptomsUpdated = true;
+                return {
+                    ...item,
+                    ...syncedSymptom.value,
+                };
+            }), relinkedSymptoms);
+            if (symptoms.length !== (d.symptoms || []).length) symptomsUpdated = true;
+
+            // Only a problem whose own key changed is re-keyed; a symptom change leaves its key as it is.
             const synced = {
                 ...d,
-                key: name,
+                ...(!problemDataKey ? {} : { key: name }),
                 ...(!problemDataKey ? {} : {
                     keyId: problemDataKey.uniqueKey,
                     key: problemDataKey.name,
                     name: problemDataKey.label,
                 }),
+                symptoms,
             };
-            const updated = !!problemDataKey && (
+            const updated = symptomsUpdated || (!!problemDataKey && (
                 `${synced.keyId || ''}` !== `${d.keyId || ''}` ||
                 `${synced.key || ''}` !== `${d.key || ''}` ||
                 `${synced.name || ''}` !== `${d.name || ''}`
-            );
+            ));
 
             return {
                 ...synced,

@@ -3,6 +3,7 @@ import assert from "assert"
 import {
   buildDataKeyParentIndex,
   getBlockedChildDeletions,
+  isStandaloneOptionKey,
   validateDataKeyOptionsAddition,
   wouldCreateDataKeyCycle,
 } from "../lib/data-key-children"
@@ -389,6 +390,24 @@ assert.deepEqual(
     validateDataKeyOptionsAddition({ ...args, nextOptions: [...parentA.options, "parent_a"], onTypeMismatch: () => {} }) || "",
     /option of itself/,
     "a self-link still fails on imports",
+  )
+}
+
+// Standalone options: option-type keys no parent links.
+{
+  const linkedOption = { uuid: "o-1", uniqueKey: "linked_opt", name: "Linked", label: "Linked", dataType: "option", options: [] }
+  const looseOption = { uuid: "o-2", uniqueKey: "loose_opt", name: "Loose", label: "Loose", dataType: "diagnosis_symptom_option", options: [] }
+  const parent = { uuid: "p-1", uniqueKey: "p", name: "P", label: "P", dataType: "dropdown", options: ["linked_opt"] }
+  const index = buildDataKeyParentIndex([linkedOption, looseOption, parent])
+  assert.equal(isStandaloneOptionKey(looseOption, index), true, "an unlinked option is standalone")
+  assert.equal(isStandaloneOptionKey(linkedOption, index), false, "a child option is changed through its parent")
+  assert.equal(isStandaloneOptionKey(parent, index), false, "a parent is not an option")
+  assert.equal(isStandaloneOptionKey(child1, index), false, "a non-option key is never a standalone option")
+  const byUuidParent = { ...parent, uuid: "p-2", uniqueKey: "p2", options: [looseOption.uuid] }
+  assert.equal(
+    isStandaloneOptionKey(looseOption, buildDataKeyParentIndex([looseOption, byUuidParent])),
+    false,
+    "an option a parent lists by uuid is linked too",
   )
 }
 
