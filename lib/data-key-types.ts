@@ -68,3 +68,19 @@ export function normalizeDataKeyCompatibilityType(dataType?: string | null) {
 export function buildNormalizedDataKeyMatchKey(value: string, dataType?: string | null) {
     return `${normalizeDataKeyType(dataType)}::${normalizeDataKeyMatchValue(value)}`;
 }
+
+const OUTCOME_TYPES = new Set(['option', 'diagnosis', 'problem']);
+// a diagnosis's or problem's symptom (diagnosis_symptom_sign, diagnosis_symptom_risk, ...)
+const isOutcomeType = (type: string) => OUTCOME_TYPES.has(type) || /^(diagnosis|problem)_symptom(_|$)/.test(type);
+
+/**
+ * Two types that are kinds of the same thing, so a key can move between them without its questions
+ * meaning something else: dropdown and single select, number and timer, date and date-time, and an
+ * option, the diagnosis or problem it stands for, and their symptoms.
+ */
+export function relatedDataKeyTypes(a?: string | null, b?: string | null) {
+    const x = normalizeDataKeyCompatibilityType(a);
+    const y = normalizeDataKeyCompatibilityType(b);
+    if (x === y) return true;
+    return isOutcomeType(x) && isOutcomeType(y);
+}

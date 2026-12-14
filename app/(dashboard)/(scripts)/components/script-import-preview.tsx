@@ -22,6 +22,7 @@ const CHANGE_LABELS: Record<ScriptImportChange['kind'], string> = {
     conflict_source_wins: 'Changed on both: source version used',
     conflict_kept_target: 'Changed here, removed on source: kept',
     replaced_without_history: 'Differs here: source version used (first import)',
+    kept_target_value: 'Changed here since the last import: kept',
 };
 
 // Same palette as the changelogs: added = create, removed = delete, conflicts/differences = restore (amber).
@@ -33,6 +34,7 @@ const KIND_BADGE: Record<ScriptImportChange['kind'], string> = {
     conflict_source_wins: CHANGELOG_ACTION_BADGE_CLASSES.restore,
     conflict_kept_target: CHANGELOG_ACTION_BADGE_CLASSES.restore,
     replaced_without_history: CHANGELOG_ACTION_BADGE_CLASSES.restore,
+    kept_target_value: CHANGELOG_DEFAULT_ACTION_BADGE_CLASS,
 };
 
 type Filter = 'all' | 'added' | 'removed' | 'attention' | 'kept';
@@ -40,7 +42,7 @@ const FILTER_KINDS: Record<Exclude<Filter, 'all'>, ScriptImportChange['kind'][]>
     added: ['added_from_source'],
     removed: ['removed_by_source'],
     attention: ['conflict_source_wins', 'conflict_kept_target', 'replaced_without_history'],
-    kept: ['kept_target_only', 'kept_target_removal'],
+    kept: ['kept_target_only', 'kept_target_removal', 'kept_target_value'],
 };
 
 function Chip({ className, children }: { className?: string; children: React.ReactNode; }) {
