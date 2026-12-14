@@ -127,6 +127,8 @@ export function buildImportContentKey(params: {
     keepTargetOnly?: boolean;
     /** Keys chosen to lower to the source's confidentiality. */
     lowerConfidentiality?: string[];
+    /** Options only on this editor chosen for removal. */
+    removeTargetOnlyOptions?: string[];
 }): string {
     const scriptsIds = Array.from(new Set((params.scriptsIds || []).filter((id): id is string => !!id))).sort();
     // Everything that changes what the import does is part of the key. Without the options, an import
@@ -145,6 +147,7 @@ export function buildImportContentKey(params: {
         flag(params.confirmSourceMismatch),
         flag(params.keepTargetOnly),
         Array.from(new Set((params.lowerConfidentiality || []).filter(Boolean))).sort().join(","),
+        Array.from(new Set((params.removeTargetOnlyOptions || []).filter(Boolean))).sort().join(","),
         params.requestKey || '',
     ].join("::");
 }

@@ -10,6 +10,7 @@ import { v4 } from "uuid"
 import { getPublishedEntityVersion } from "@/lib/changelog-rollback"
 import { removeHexCharacters } from "@/databases/utils"
 import { buildDeleteChangeSnapshots } from "@/lib/changelog-publish"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 export async function _publishConfigKeys(opts?: {
   broadcastAction?: boolean
@@ -17,6 +18,8 @@ export async function _publishConfigKeys(opts?: {
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const results: { success: boolean; errors?: string[] } = { success: false }
   const changeLogs: SaveChangeLogData[] = []
@@ -33,8 +36,14 @@ export async function _publishConfigKeys(opts?: {
     let updates: (typeof configKeysDrafts.$inferSelect)[] = []
     let inserts: (typeof configKeysDrafts.$inferSelect)[] = []
 
+    const selectedDrafts = selectionWhere(configKeysDrafts.configKeyDraftId, opts.selection?.configKeyDraftIds)
+    const selectedDeletions = selectionWhere(pendingDeletion.id, opts.selection?.pendingDeletionIds)
+
     const res = await client.query.configKeysDrafts.findMany({
-      where: !opts?.userId ? undefined : eq(configKeysDrafts.createdByUserId, opts?.userId),
+      where: and(
+        !opts?.userId ? undefined : eq(configKeysDrafts.createdByUserId, opts?.userId),
+        selectedDrafts,
+      ),
     })
 
     updates = res.filter((s) => s.configKeyId)
@@ -130,12 +139,16 @@ export async function _publishConfigKeys(opts?: {
 
     await client
       .delete(configKeysDrafts)
-      .where(!opts?.userId ? undefined : eq(configKeysDrafts.createdByUserId, opts.userId))
+      .where(and(
+        !opts?.userId ? undefined : eq(configKeysDrafts.createdByUserId, opts.userId),
+        selectedDrafts,
+      ))
 
     let deleted = await client.query.pendingDeletion.findMany({
       where: and(
         isNotNull(pendingDeletion.configKeyId),
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectedDeletions,
       ),
       columns: { configKeyId: true },
       with: {
@@ -212,6 +225,7 @@ export async function _publishConfigKeys(opts?: {
         and(
           or(isNotNull(pendingDeletion.configKeyId), isNotNull(pendingDeletion.configKeyDraftId)),
           !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+          selectedDeletions,
         ),
       )
 

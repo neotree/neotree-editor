@@ -135,7 +135,7 @@ function getReplacementOptionLabel(item: Pick<DataKey, 'name' | 'label'>) {
     return item.label && item.label !== item.name ? item.label : undefined;
 }
 
-function SearchableReplacementSelect({
+export function SearchableReplacementSelect({
     candidates,
     dataTypeLabel,
     pickerDescription,

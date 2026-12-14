@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { LinkedListNoticeBanner } from '@/components/linked-option-lists/notice';
 import { useForm, Controller } from 'react-hook-form';
 import { ArrowLeftRightIcon, EditIcon, ExternalLinkIcon, EyeIcon, MoreVertical, PlusIcon, TrashIcon } from 'lucide-react';
 import { arrayMoveImmutable } from "array-move";
@@ -562,7 +563,7 @@ function Form({
             if (usage.kind === 'screen_item') return 'item';
             if (usage.kind === 'screen_field_item') return 'field item';
             if (usage.kind === 'diagnosis') return 'diagnosis';
-            if (usage.kind === 'diagnosis_symptom') return 'symptom';
+            if (usage.kind === 'diagnosis_symptom' || usage.kind === 'problem_symptom') return 'symptom';
             if (usage.kind === 'problem') return 'problem';
             if (usage.kind === 'script_nuid_search_field') return 'NUID search field';
             return 'open';
@@ -1029,6 +1030,11 @@ function Form({
 
                                 return (
                                     <div className="mt-4 pt-4 border-t border-t-border">
+                                        <LinkedListNoticeBanner
+                                            member={uniqueKeyValue ? { kind: 'data_key', dataKeyId: uniqueKeyValue } : null}
+                                            refreshKey={dataKey?.options}
+                                            className="mb-4"
+                                        />
                                         <DataTable
                                             sortable={!optionsLocked}
                                             onSort={(oldIndex: number, newIndex: number) => {

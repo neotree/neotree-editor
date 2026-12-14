@@ -24,6 +24,7 @@ import type { ScriptImportPreview } from "@/lib/script-import-preview";
 import { ScriptImportPreviewSummary } from "./script-import-preview";
 import { ImportSourcePicker } from "./import-source-picker";
 import { ImportConfidentialityChoices, publishNote } from "./import-confidentiality-choices";
+import { ImportTargetOnlyOptions, suggestedTargetOnlyRemovals } from "./import-target-only-options";
 import { Title } from "./title";
 
 type Step = 'source' | 'review' | 'running' | 'done' | 'error';
@@ -124,6 +125,11 @@ export function ScriptsImportModal({
     const [confidentialityAcknowledged, setConfidentialityAcknowledged] = useState(false);
     // the choices a running preview was asked with (they count as previewed once it succeeds)
     const runningLowerConfidentiality = useRef<string[]>([]);
+    // Options only the questions here have: the ones to remove (ticked to start: the ones the source dropped).
+    const [removeTargetOnlyOptions, setRemoveTargetOnlyOptions] = useState<string[]>([]);
+    // whether the suggested removals were ticked for the current choices (a preview that failed, e.g. on a
+    // source mismatch, did not)
+    const removalsSuggested = useRef(false);
 
     const running = step === 'running';
     const [targetTitle, setTargetTitle] = useState('');
@@ -144,6 +150,8 @@ export function ScriptsImportModal({
         setLowerConfidentiality([]);
         setPreviewedLowerConfidentiality([]);
         setConfidentialityAcknowledged(false);
+        setRemoveTargetOnlyOptions([]);
+        removalsSuggested.current = false;
         if (step === 'review') setStep('source');
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [siteId, scriptIds.join(','), dataKeysMode, drugsMode]);
@@ -159,6 +167,7 @@ export function ScriptsImportModal({
         return lowerConfidentiality.length !== previewed.size || lowerConfidentiality.some(k => !previewed.has(k));
     }, [lowerConfidentiality, previewedLowerConfidentiality]);
     const loweredConfidentiality = confidentialityItems.filter(c => previewedLowerConfidentiality.includes(c.uniqueKey));
+    const targetOnlyOptions = useMemo(() => (preview || []).flatMap(p => p.targetOnlyOptions || []), [preview]);
     // a choice changes what is imported: the acknowledgement is for the choices as they are
     useEffect(() => { setConfidentialityAcknowledged(false); }, [lowerConfidentiality]);
 
@@ -178,6 +187,8 @@ export function ScriptsImportModal({
         setLowerConfidentiality([]);
         setPreviewedLowerConfidentiality([]);
         setConfidentialityAcknowledged(false);
+        setRemoveTargetOnlyOptions([]);
+        removalsSuggested.current = false;
         setScriptIds(defaultSourceScriptId ? [defaultSourceScriptId] : []);
         setRequestKey(newRequestKey());
     };
@@ -202,6 +213,15 @@ export function ScriptsImportModal({
         }
         if (dryRun) {
             setPreview(res.preview || []);
+            // a first preview suggests removals; a preview redone for other choices keeps the person's
+            const listedOptions = (res.preview || []).flatMap(p => p.targetOnlyOptions || []);
+            const suggestNow = !removalsSuggested.current;
+            removalsSuggested.current = true;
+            setRemoveTargetOnlyOptions(previous => {
+                if (suggestNow) return suggestedTargetOnlyRemovals(listedOptions);
+                const listed = new Set(listedOptions.map(o => o.id));
+                return previous.filter(id => listed.has(id));
+            });
             setPreviewedLowerConfidentiality(runningLowerConfidentiality.current);
             setStep('review');
             return;
@@ -277,6 +297,8 @@ export function ScriptsImportModal({
             keepTargetOnly,
             // only meaningful when the source's changes are applied (adding never lowers confidentiality)
             lowerConfidentiality: dataKeysMode === 'apply' ? lowerConfidentiality : [],
+            // a preview lists them; only the import removes them
+            removeTargetOnlyOptions: dryRun ? [] : removeTargetOnlyOptions,
         };
         if (dryRun) runningLowerConfidentiality.current = requestBody.lowerConfidentiality;
         try {
@@ -550,7 +572,7 @@ export function ScriptsImportModal({
                                 </ErrorCard>
                             )}
                             {preview.map((p) => (
-                                <ScriptImportPreviewSummary key={p.sourceScript.scriptId} preview={p} />
+                                <ScriptImportPreviewSummary key={p.sourceScript.scriptId} preview={p} removedOptionIds={removeTargetOnlyOptions} />
                             ))}
 
                             <ImportConfidentialityChoices
@@ -561,6 +583,13 @@ export function ScriptsImportModal({
                                 onUpdatePreview={() => run(true)}
                                 acknowledged={confidentialityAcknowledged}
                                 onAcknowledgedChange={setConfidentialityAcknowledged}
+                                disabled={disabled}
+                            />
+
+                            <ImportTargetOnlyOptions
+                                items={targetOnlyOptions}
+                                value={removeTargetOnlyOptions}
+                                onChange={setRemoveTargetOnlyOptions}
                                 disabled={disabled}
                             />
 
@@ -847,7 +876,7 @@ function ImportProgress({
                 </div>
                 <div className="mt-1 text-xs text-muted-foreground">{description}</div>
             </div>
-            <ScrollArea className="max-h-[320px]">
+            <ScrollArea className="max-h-80">
                 <div className="flex flex-col gap-y-1.5">
                     {steps.filter(s => !s.optional || s.key in events).map(s => {
                         const active = latestEvent === s.key && events[s.key] !== false;
