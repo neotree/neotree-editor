@@ -3,7 +3,10 @@ import type { DbOrTransaction } from '@/databases/pg/db-client';
 import { _getDiagnoses, _getProblems, _getScreens } from '@/databases/queries/scripts';
 import { syncScriptConditionReferences } from '@/lib/data-key-condition-sync';
 import type { ConditionNameRename } from '@/lib/conditional-expression/rename-references';
-import { _saveDiagnoses, _saveProblems, _saveScreens } from '../scripts';
+import { _saveDiagnoses, _saveProblems, _saveScreens, _saveScripts } from '../scripts';
+import db from '@/databases/pg/drizzle';
+import { scripts as scriptsTable, scriptsDrafts } from '@/databases/pg/schema';
+import { and, inArray, isNull } from 'drizzle-orm';
 import { describeError } from '@/lib/server/db-errors';
 
 export type SyncConditionRefsResponse = {
@@ -58,6 +61,33 @@ export async function _syncConditionRefsAfterReplacement({
         ];
         if (loadErrors.length) throw new Error(loadErrors[0]);
 
+        // NUID Search fields live on the script record (its draft when there is one).
+        const executor = client || db;
+        const [scriptDraftRows, publishedScriptRows] = await Promise.all([
+            executor.select({ scriptId: scriptsDrafts.scriptDraftId, data: scriptsDrafts.data, createdByUserId: scriptsDrafts.createdByUserId })
+                .from(scriptsDrafts).where(inArray(scriptsDrafts.scriptDraftId, scriptsIds)),
+            executor.select({ scriptId: scriptsTable.scriptId, nuidSearchFields: scriptsTable.nuidSearchFields, title: scriptsTable.title })
+                .from(scriptsTable).where(and(inArray(scriptsTable.scriptId, scriptsIds), isNull(scriptsTable.deletedAt))),
+        ]);
+        // older rows may hold the list as a JSON string
+        const fieldList = (value: unknown): any[] => {
+            if (Array.isArray(value)) return value;
+            if (typeof value === 'string') { try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; } }
+            return [];
+        };
+        const scriptRecords = new Map<string, { nuidSearchFields: any[]; title?: string | null; draftOwner?: string | null; isDraft: boolean }>();
+        publishedScriptRows.forEach((row) => scriptRecords.set(`${row.scriptId}`, {
+            nuidSearchFields: fieldList(row.nuidSearchFields),
+            title: row.title,
+            isDraft: false,
+        }));
+        scriptDraftRows.forEach((row) => scriptRecords.set(`${row.scriptId}`, {
+            nuidSearchFields: fieldList((row.data as any)?.nuidSearchFields),
+            title: (row.data as any)?.title,
+            draftOwner: row.createdByUserId,
+            isDraft: true,
+        }));
+
         const byScript = <T extends { scriptId?: string | null }>(rows: T[], scriptId: string) =>
             rows.filter((row) => `${row.scriptId || ''}` === scriptId);
 
@@ -65,6 +95,7 @@ export async function _syncConditionRefsAfterReplacement({
         const screenPatches = [];
         const diagnosisPatches = [];
         const problemPatches = [];
+        const scriptPatches: { scriptId: string; nuidSearchFields: any[] }[] = [];
 
         // Evidence for each rename is per script, so plan one script at a time.
         for (const scriptId of scriptsIds) {
@@ -72,8 +103,10 @@ export async function _syncConditionRefsAfterReplacement({
                 screens: byScript(screensRes.data, scriptId),
                 diagnoses: byScript(diagnosesRes.data, scriptId),
                 problems: byScript(problemsRes.data, scriptId),
+                nuidSearchFields: scriptRecords.get(scriptId)?.nuidSearchFields || [],
                 renames: renamesByScript.get(scriptId) || [],
             });
+            if (plan.nuidSearchFields) scriptPatches.push({ scriptId, nuidSearchFields: plan.nuidSearchFields });
             rewritten += plan.rewritten;
             screenPatches.push(...plan.screens);
             diagnosisPatches.push(...plan.diagnoses);
@@ -87,6 +120,9 @@ export async function _syncConditionRefsAfterReplacement({
             const diagnosesById = new Map(diagnosesRes.data.map((diagnosis) => [diagnosis.diagnosisId, diagnosis]));
             const problemsById = new Map(problemsRes.data.map((problem) => [problem.problemId, problem]));
             const blocked = [
+                ...scriptPatches.map((patch) => scriptRecords.get(patch.scriptId))
+                    .filter((record) => !!record?.isDraft && (record.draftOwner || null) !== (userId || null))
+                    .map((record) => `the NUID Search fields of “${record?.title || ''}”`),
                 ...screenPatches.map((patch: any) => screensById.get(patch.screenId)).filter(othersDraft)
                     .map((screen: any) => `“${screen.title || screen.label || screen.refId || screen.screenId}”${screen.scriptTitle ? ` (${screen.scriptTitle})` : ''}`),
                 ...diagnosisPatches.map((patch: any) => diagnosesById.get(patch.diagnosisId)).filter(othersDraft)
@@ -117,6 +153,16 @@ export async function _syncConditionRefsAfterReplacement({
             const res = await _saveDiagnoses({
                 userId,
                 data: diagnosisPatches as Parameters<typeof _saveDiagnoses>[0]['data'],
+                draftOrigin: 'data_key_sync',
+                client,
+            });
+            if (res.errors?.length) throw new Error(res.errors[0]);
+        }
+
+        if (scriptPatches.length) {
+            const res = await _saveScripts({
+                userId,
+                data: scriptPatches as Parameters<typeof _saveScripts>[0]['data'],
                 draftOrigin: 'data_key_sync',
                 client,
             });

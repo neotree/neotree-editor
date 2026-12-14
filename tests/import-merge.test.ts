@@ -9,7 +9,14 @@ import {
   mergeOptionKeys,
   orderMergedEntities,
   planEntityMerge,
+  itemsNotIn,
+  dropStaleKeptKeyIds,
+  KEPT_TARGET_KEY_ID,
+  TARGET_ONLY_OPTION_ID,
+  mergeEntity,
+  referenceName,
   FIELD_SPEC,
+  PROBLEM_SPEC,
   SCREEN_ITEM_SPEC,
 } from "../lib/import-merge";
 
@@ -138,6 +145,12 @@ const values = (items: any[]) => items.map((i) => i.value ?? i.id);
   assert.deepEqual(additive.options, ["a", "live", "b", "new"], "additive merge appends source additions only");
   assert.deepEqual(additive.removed, []);
 
+  const firstApply = mergeOptionKeys({ source: ["c", "a", "new"], target: ["a", "live", "c"], base: null, additiveOnly: false });
+  assert.deepEqual(firstApply.options, ["c", "a", "live", "new"], "applying the source's changes without a base: the source's order, nothing removed, LIVE-only option after its LIVE neighbour");
+  assert.deepEqual(firstApply.removed, []);
+  const firstAdd = mergeOptionKeys({ source: ["c", "a", "new"], target: ["a", "live", "c"], base: null, additiveOnly: true });
+  assert.deepEqual(firstAdd.options, ["a", "live", "c", "new"], "adding only keeps this editor's order");
+
   const threeWay = mergeOptionKeys({ source: ["a", "new"], target: ["a", "b", "live"], base: ["a", "b"], additiveOnly: false });
   assert.deepEqual(threeWay.options, ["a", "live", "new"], "source removal (b) applied, LIVE-only option kept next to its LIVE neighbour");
   assert.deepEqual(threeWay.removed, ["b"]);
@@ -232,6 +245,151 @@ const values = (items: any[]) => items.map((i) => i.value ?? i.id);
   const merged = mergeList(source, target, source, FIELD_SPEC.children!.items, "field", report);
   assert.equal(merged[0].image1.fileId, "11111111-1111-4111-8111-111111111111", "the target keeps its own copy of the file");
   assert.ok(!contentChanged(merged[0], target[0]), "and nothing counts as changed");
+}
+
+// ── NEOAPP-1627: what this editor had after the last import (targetBase) ──────────────────────────────
+// Unknown (null): an older import record. The target never took the source's values, so a difference is
+// not taken as an edit made here: the source's value is used and listed.
+{
+  const spec = FIELD_SPEC.children!.items;
+  const report = createMergeReport();
+  const base = [opt("R", "Reactive"), opt("NR", "Non reactive")];
+  const source = [opt("HIVPos", "Positive", { itemId: "i-R" }), opt("NR", "Non reactive")];
+  const target = [opt("R", "Reactive"), opt("NR", "Non reactive (old LIVE)")];
+  // base == source for NR: without the target history the LIVE wording would look like a LIVE edit
+  const merged = mergeList(source, target, base, spec, "field", report, null);
+  assert.equal(merged.find((i: any) => i.itemId === "i-R").value, "HIVPos", "source renamed the option: renamed here");
+  assert.equal(merged.find((i: any) => i.value === "NR").label, "Non reactive", "unknown history: the source wording is used");
+  assert.ok(report.events.some((e) => e.kind === "replaced_without_history" && e.identity === "i-NR"), "and listed");
+
+  // Known history: the same LIVE wording was changed here after the last import, so it is kept and listed.
+  const known = createMergeReport();
+  const targetBase = [opt("R", "Reactive"), opt("NR", "Non reactive")];
+  const merged2 = mergeList(source, target, base, spec, "field", known, targetBase);
+  assert.equal(merged2.find((i: any) => i.value === "NR").label, "Non reactive (old LIVE)");
+  assert.ok(known.events.some((e) => e.kind === "kept_target_value" && e.identity === "i-NR"));
+
+  // No recorded target base (an import still pending): the target's value stays, as before, without a
+  // listing (the difference may be the last import's own doing, e.g. a key id or confidentiality kept here).
+  const pendingReport = createMergeReport();
+  const merged3 = mergeList(source, target, base, spec, "field", pendingReport);
+  assert.equal(merged3.find((i: any) => i.value === "NR").label, "Non reactive (old LIVE)");
+  assert.ok(!pendingReport.events.some((e) => e.kind === "kept_target_value" || e.kind === "replaced_without_history"));
+
+  // Known history where this editor still has what the import left: nothing is reported.
+  const same = createMergeReport();
+  mergeList(source, targetBase, base, spec, "field", same, targetBase);
+  assert.ok(!same.events.some((e) => e.kind === "kept_target_value" || e.kind === "conflict_source_wins"));
+}
+
+// A source option the target does not have: with unknown history it is added (not taken as removed here);
+// with a known history it stays removed, whether it was removed here after the last import or that import
+// already kept this editor's removal (it is then not in the target base either).
+{
+  const spec = FIELD_SPEC.children!.items;
+  const base = [opt("a"), opt("b")];
+  const source = [opt("a"), opt("b")];
+  const target = [opt("a")];
+  assert.deepEqual(values(mergeList(source, target, base, spec, "field", createMergeReport(), null)), ["a", "b"], "unknown: added");
+  assert.deepEqual(values(mergeList(source, target, base, spec, "field", createMergeReport(), [opt("a"), opt("b")])), ["a"], "removed here: kept removed");
+  assert.deepEqual(values(mergeList(source, target, base, spec, "field", createMergeReport(), [opt("a")])), ["a"], "removal kept by the last import: still kept");
+}
+
+// Entities: same rules for screens, diagnoses and problems.
+{
+  const dx = (id: string, name: string) => ({ diagnosisId: id, name, key: name, position: 1 });
+  const source = [dx("dev-1", "Bronchiolitis")];
+  const base = source;
+  const storedIdMap = { "dev-1": "live-1" };
+  const run = (targetBase: any) => planEntityMerge({ kind: "diagnoses", source, target: [], base, storedIdMap, keepTargetOnly: true, newId: () => "new-1", report: createMergeReport(), targetBase });
+  assert.equal(run(undefined).save.length, 0, "no target history: deleted here, deletion kept (as before)");
+  assert.equal(run([dx("live-1", "Bronchiolitis")]).save.length, 0, "deleted here after the last import: kept deleted");
+  assert.equal(run([]).save.length, 0, "deleted here before the last import, which kept the deletion: kept deleted");
+  assert.equal(run(null).save.length, 1, "unknown history: added");
+}
+
+// Options here that the source does not have
+{
+  const spec = FIELD_SPEC.children!.items;
+  const left = itemsNotIn([opt("a"), opt("Prem", "Premature"), opt("b")], [opt("a"), opt("b"), opt("Premature")], spec);
+  assert.deepEqual(values(left), ["Prem"]);
+}
+
+// Empty values at any depth are the same: a copied screen stores null where the source has ''
+{
+  assert.equal(contentChanged({ title: "A", skipToScreenId: "" }, { title: "A", skipToScreenId: null }), false);
+  assert.equal(contentChanged({ fields: [{ key: "HR", calculation: "" }] }, { fields: [{ key: "HR" }] }), false);
+  assert.equal(contentChanged({ fields: [{ key: "HR", calculation: "" }] }, { fields: [{ key: "HR", calculation: "$x" }] }), true);
+}
+
+// A keyId on one side only (filled in by the import's library match) is not an edit; a different one is
+{
+  // against this editor's current copy a keyId gained is a change to save
+  assert.equal(contentChanged({ items: [{ value: "MYSB", label: "M" }] }, { items: [{ value: "MYSB", label: "M", keyId: "k1" }] }), true);
+  // the removal kept on the target stays kept when the source's copy only gained a keyId
+  const report = createMergeReport();
+  const base = [opt("a"), opt("MYSB")];
+  const source = [opt("a"), { ...opt("MYSB"), keyId: "filled-in" }];
+  const merged = mergeList(source, [opt("a")], base, FIELD_SPEC.children!.items, "Spine", report, [opt("a")]);
+  assert.deepEqual(values(merged), ["a"]);
+  assert.ok(report.events.some(e => e.kind === "kept_target_removal"));
+  // a different keyId is a change: the source wins over the removal
+  const report2 = createMergeReport();
+  const relinked = mergeList([opt("a"), { ...opt("MYSB"), keyId: "k2" }], [opt("a")], [opt("a"), { ...opt("MYSB"), keyId: "k1" }], FIELD_SPEC.children!.items, "Spine", report2, [opt("a")]);
+  assert.deepEqual(values(relinked), ["a", "MYSB"]);
+}
+
+// ── A link kept from this editor where the source's item has none must still name the item's key ─────────
+{
+  const report = createMergeReport();
+  const problem = (key: string, keyId?: string) => ({ problemId: "p1", name: "Bleeding", key, ...(keyId === undefined ? {} : { keyId }) });
+  // the source renamed the key (BL) and has no link (unresolved: undefined); this editor's link names the old key (Bld)
+  let renamed = mergeEntity(problem("BL"), problem("Bld", "k-bld"), null, PROBLEM_SPEC, "problems", report);
+  // same name on both sides, no link on the source: the link is kept, unless the import renames that key
+  let same = mergeEntity({ ...problem("Rsh"), problemId: "p2" }, { ...problem("Rsh", "k-rash"), problemId: "p2" }, null, PROBLEM_SPEC, "problems", report);
+  let fine = mergeEntity({ ...problem("NPS"), problemId: "p3" }, { ...problem("NPS", "k-nps"), problemId: "p3" }, null, PROBLEM_SPEC, "problems", report);
+  // an empty link on the source is a value: it already wins
+  assert.equal(mergeEntity({ ...problem("BL", ""), problemId: "p5" }, { ...problem("Bld", "k-bld"), problemId: "p5" }, null, PROBLEM_SPEC, "problems", createMergeReport()).keyId, "");
+  // the source's own link always wins and is never checked here
+  let sourceLinked = mergeEntity({ ...problem("X", "k-src"), problemId: "p4" }, { ...problem("X", "k-old"), problemId: "p4" }, null, PROBLEM_SPEC, "problems", report);
+  assert.equal(renamed.keyId, "k-bld");
+  assert.equal(sourceLinked.keyId, "k-src");
+  assert.equal([renamed, same, fine, sourceLinked].filter((e: any) => e[KEPT_TARGET_KEY_ID]).length, 3);
+  // the mark survives copies made with a spread, and is not part of the saved JSON
+  const copies = [renamed, same, fine, sourceLinked].map(e => ({ ...e }));
+  assert.ok(!JSON.stringify(copies).includes("kept"));
+  const names: Record<string, string> = { "k-bld": "Bld", "k-rash": "Rash", "k-nps": "NPS", "k-src": "Other" };
+  const unlinked = dropStaleKeptKeyIds([{ wrapper: copies }], (id) => names[id]);
+  [renamed, same, fine, sourceLinked] = copies as any;
+  assert.deepEqual(unlinked.map(u => u.name).sort(), ["BL", "Rsh"]);
+  assert.equal(renamed.keyId, "", "renamed on the source without a link: unlinked");
+  assert.equal(same.keyId, "", "the import renames the linked key: unlinked");
+  assert.equal(fine.keyId, "k-nps", "the key still has the item's name: kept");
+  assert.equal(sourceLinked.keyId, "k-src");
+  // a key this library doesn't know is left alone (nothing to compare)
+  const r2 = createMergeReport();
+  const unknown = mergeEntity(problem("BL"), problem("Bld", "k-gone"), null, PROBLEM_SPEC, "problems", r2);
+  assert.deepEqual(dropStaleKeptKeyIds([unknown], () => undefined), []);
+  assert.equal(unknown.keyId, "k-gone");
+  // option items: kept in nested lists, named by value
+  const r3 = createMergeReport();
+  const merged = mergeList([opt("Y", "Yes")], [opt("Y", "Yes", { keyId: "k-yes" })], null, FIELD_SPEC.children!.items, "field", r3);
+  const nested = [{ fields: [{ items: merged.map(i => ({ ...i, forbidWith: [] })) }] }];
+  assert.deepEqual(dropStaleKeptKeyIds(nested, () => "Yes").map(u => u.name), ["Y"]);
+  assert.equal(nested[0].fields[0].items[0].keyId, "");
+  // an option only this editor has: its key is renamed by the import -> unlinked; the target's own copy is untouched
+  const r4 = createMergeReport();
+  const mine: Record<string, any> = opt("Hydro", "Hydrocephalus", { keyId: "k-hydro" });
+  const withMine = mergeList([opt("Y", "Yes", { keyId: "k-yes" })], [opt("Y", "Yes", { keyId: "k-yes" }), mine], null, FIELD_SPEC.children!.items, "field", r4);
+  const keyNames: Record<string, string> = { "k-yes": "Y", "k-hydro": "HYDR" };
+  (withMine[1] as any)[TARGET_ONLY_OPTION_ID] = "s1|f1|i-Hydro";
+  assert.deepEqual(dropStaleKeptKeyIds([withMine], (id) => keyNames[id]).map(u => [u.name, u.optionId]), [["Hydro", "s1|f1|i-Hydro"]]);
+  assert.equal(withMine[1].keyId, "");
+  assert.equal(mine.keyId, "k-hydro", "this editor's current item (compared with the result) is not changed");
+  assert.equal(contentChanged({ items: withMine }, { items: [opt("Y", "Yes", { keyId: "k-yes" }), mine] }), true, "the unlink is a change to save");
+  assert.equal(referenceName({ value: "Y", key: "ignored" }), "Y");
+  assert.equal(referenceName({ id: "SI", label: "Screen item", key: "" }), "SI");
+  assert.equal(referenceName({ name: "Symptom", key: "" }), "Symptom");
 }
 
 console.log("import-merge tests passed");

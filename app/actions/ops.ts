@@ -8,7 +8,7 @@ import logger from "@/lib/logger"
 import { isAllowed } from "./is-allowed"
 import { getAuthenticatedUser } from "./get-authenticated-user"
 import { _clearPendingDeletion, _processPendingDeletion } from "@/databases/mutations/ops"
-import { _settlePendingScriptImports } from "@/databases/mutations/scripts/_script_import_sources"
+import { _getPendingImportScriptsWithDrafts, _settlePendingScriptImports } from "@/databases/mutations/scripts/_script_import_sources"
 import { clearContentSyncStatusCache, getOpenHotfixes, recordTargetFingerprints } from "@/lib/server/content-sync"
 import { normalizeContentSyncSettings, type ContentSyncSettings, type OpenHotfix } from "@/lib/content-sync"
 import * as opsQueries from "@/databases/queries/ops"
@@ -1710,6 +1710,8 @@ export async function publishData({
         await assertSelectedChildrenHaveScripts(selection, tx)
         dataKeyOperationsQueuedBefore = await dataKeysMutations._countDataKeyOperationQueue({ userId, client: tx })
       }
+      // Imports whose drafts this publish can publish (see _settlePendingScriptImports below).
+      const importsWithDraftsBefore = await _getPendingImportScriptsWithDrafts(tx)
 
       const publishConfigKeys = await configKeysMutations._publishConfigKeys({
         userId,
@@ -1814,7 +1816,11 @@ export async function publishData({
       if (!processPendingDeletion.success) throw new Error(processPendingDeletion.errors?.join(", ") || "Failed to publish pending deletions")
 
       // Imports whose drafts are now all published become the base for the next import's merge.
-      const settled = await _settlePendingScriptImports({ outcome: "published", client: tx })
+      const settled = await _settlePendingScriptImports({
+        outcome: "published",
+        withDraftsBeforePublish: importsWithDraftsBefore,
+        client: tx,
+      })
       promotedImportScriptIds = settled.promotedScriptIds || []
 
       await tx.update(editorInfo).set({ dataVersion: nextDataVersion, lastPublishDate: new Date() }).where(eq(editorInfo.id, editor.id))

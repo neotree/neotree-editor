@@ -40,6 +40,7 @@ export async function POST(req: NextRequest) {
             confirmSourceMismatch: !!body.confirmSourceMismatch,
             keepTargetOnly: body.keepTargetOnly !== false,
             lowerConfidentiality: Array.isArray(body.lowerConfidentiality) ? body.lowerConfidentiality.map(String) : [],
+            removeTargetOnlyOptions: Array.isArray(body.removeTargetOnlyOptions) ? body.removeTargetOnlyOptions.map(String) : [],
         };
         const { resume, ...copyParams } = body;
         const job = startOrJoinImportJob({
