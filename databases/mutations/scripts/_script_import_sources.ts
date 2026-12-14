@@ -211,14 +211,21 @@ export async function captureImportRows(scriptId: string, client?: DbOrTransacti
 
 type PendingImport = { targetScriptId: string; pendingSnapshot: ScriptImportSnapshot | null };
 
+/** Whether an import recorded rows of its own (see captureImportRows). */
+function hasImportRows(snapshot: ScriptImportSnapshot | null | undefined) {
+    const rows = snapshot?.rows;
+    return !!rows && Object.values(rows).some(ids => Array.isArray(ids) && ids.length > 0);
+}
+
 /**
  * For each pending import: how many of its own drafts and queued deletions are still queued (its recorded
- * rows). Records from before the rows were kept count every draft of the script instead.
+ * rows). Records from before the rows were kept count every draft of the script instead, and so does an
+ * import whose drafts were all written by something else (the data key cascade it ran): it recorded none.
  */
 async function countImportRows(pending: PendingImport[], executor: DbOrTransaction) {
     const counts = new Map<string, number>();
-    const known = pending.filter(p => p.pendingSnapshot?.rows);
-    const older = pending.filter(p => !p.pendingSnapshot?.rows).map(p => p.targetScriptId);
+    const known = pending.filter(p => hasImportRows(p.pendingSnapshot));
+    const older = pending.filter(p => !hasImportRows(p.pendingSnapshot)).map(p => p.targetScriptId);
 
     if (older.length) (await _countScriptDrafts(older, executor)).forEach((n, id) => counts.set(id, n));
     if (!known.length) return counts;

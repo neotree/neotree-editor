@@ -1714,6 +1714,30 @@ export const dataKeyDuplicateDismissals = pgTable(
   },
 )
 
+// LINKED OPTION LISTS (NEOAPP-1606)
+// Option lists that must stay identical although they sit under different data keys or places: an
+// option added to or removed from one member is applied to the others as drafts. Editor configuration
+// only; never published or sent to the app. See lib/linked-option-lists.ts for the member kinds.
+export type LinkedOptionListMember =
+  | { kind: "data_key"; dataKeyId: string }
+  | { kind: "screen_items"; screenId: string }
+  | { kind: "field_items"; screenId: string; fieldKeyId: string }
+  | { kind: "cds_diagnoses"; scriptId: string }
+  | { kind: "cds_problems"; scriptId: string }
+
+export const linkedOptionLists = pgTable("nt_linked_option_lists", {
+  id: serial("id").primaryKey(),
+  groupId: uuid("group_id").notNull().unique().defaultRandom(),
+  name: text("name").notNull(),
+  members: jsonb("members").$type<LinkedOptionListMember[]>().default([]).notNull(),
+  createdByUserId: uuid("created_by_user_id").references(() => users.userId, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at")
+    .defaultNow()
+    .notNull()
+    .$onUpdate(() => new Date()),
+})
+
 // SCRIPT IMPORT SOURCES
 // One row per script on this editor that was imported from another editor (e.g. LIVE <- DEV).
 // - base_snapshot: the source content this script's PUBLISHED state corresponds to (the common ancestor
