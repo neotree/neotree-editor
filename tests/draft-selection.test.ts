@@ -222,4 +222,19 @@ assert.match(opsSource, /WHOLE_SCRIPT_CHECK_NOTE/)
 // 8. The selection survives paging.
 assert.match(workspaceSource, /params\.delete\("page"\)/, "changing page does not clear the selection")
 
+
+// --- follow-up fixes (PR #275 re-review) -------------------------------------------------------------
+
+// 1. Partial import detection only counts the import's own rows, not other drafts of the script.
+const importsSource2 = readFileSync(resolve(process.cwd(), "databases/mutations/scripts/_script_import_sources.ts"), "utf8")
+assert.match(importsSource2, /rows: await captureImportRows\(targetScriptId, executor\)/, "a pending import records the rows it wrote")
+for (const table of ["scriptsDrafts", "screensDrafts", "diagnosesDrafts", "problemsDrafts", "pendingDeletion"]) {
+  assert.ok(importsSource2.includes(`eq(${table}.draftOrigin, 'import')`), `the import's own ${table} rows are the ones with origin "import"`)
+}
+assert.match(importsSource2, /return countImportRows\(pending, executor\)/, "the count before a selective publish/discard is of the import's rows")
+assert.match(importsSource2, /const importLeft = queuedBefore \? await countImportRows\(pending, executor\)/, "and so is the count after")
+assert.match(importsSource2, /if \(queuedBefore && tookImportRows\)/, "taking only other drafts of the script does not mark the import")
+assert.match(importsSource2, /outcome === 'published' && tookImportRows &&/, "nor does it publish the import")
+assert.match(importsSource2, /rows: _rows, \.\.\.snapshot/, "the rows are not kept in the published base")
+
 console.log("draft-selection: ok")
