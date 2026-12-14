@@ -1745,6 +1745,27 @@ export type ScriptImportSnapshot = {
    * changed nothing that needed publishing): the other half of the merge base (lib/import-merge.ts).
    */
   target?: ScriptImportTargetSnapshot | null
+  /**
+   * Set while the import is pending, when only some of its drafts were published or discarded (selective
+   * publish / discard): once its last drafts go, an import that went out in part is settled as published,
+   * never forgotten, and one that lost drafts to a discard takes this editor's published copy as its target.
+   */
+  partial?: { published?: boolean; discarded?: boolean }
+  /**
+   * The drafts and queued deletions the import itself wrote (draft origin "import"), by the ids the pending
+   * draft queue uses. Set while it is pending, so that a selective publish or discard only counts as taking
+   * part of the import when it takes some of these: other drafts of the script are this editor's own.
+   * Missing on records from before it was kept: every draft of the script counts then.
+   */
+  rows?: ScriptImportRows
+}
+
+export type ScriptImportRows = {
+  scriptDraftIds: string[]
+  screenDraftIds: string[]
+  diagnosisDraftIds: string[]
+  problemDraftIds: string[]
+  pendingDeletionIds: number[]
 }
 
 export type ScriptImportTargetSnapshot = {

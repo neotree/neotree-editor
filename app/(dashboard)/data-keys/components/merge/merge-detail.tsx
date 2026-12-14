@@ -132,7 +132,9 @@ export function MergeDetail({
                 )}
                 {merge.status === 'applied' && !merge.revertible && (
                     <Callout variant="info">
-                        This {noun} can no longer be reverted: its drafts have been edited since.
+                        {merge.partlyPublished
+                            ? <>This {noun} can no longer be reverted: part of it has already been published. The rest is still in the queue.</>
+                            : <>This {noun} can no longer be reverted: its drafts have been edited since.</>}
                     </Callout>
                 )}
                 {merge.status === 'discarded' && (
