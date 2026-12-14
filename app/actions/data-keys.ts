@@ -251,6 +251,9 @@ export const saveDataKeys: typeof _saveDataKeys = async params => {
         await assertContentEditable({ area: 'dataKeys', userRole: session.user?.role, viaApiKey: session.viaApiKey, draftOrigin, });
         const res = await _saveDataKeys({
             ...params,
+            // set only by an import, on the server (copyScripts): never from a caller
+            keepAsImportedScriptIds: undefined,
+            followLibraryEntityIds: undefined,
             draftOrigin,
             userId: session.user?.userId,
         });
@@ -285,6 +288,8 @@ export const saveDataKeysIfNotExist = async (
         await assertCanManageDataKeys(session.user, { allowApiKeyAuth: true, });
         return await _saveDataKeysIfNotExist({
             ...params,
+            keepAsImportedScriptIds: undefined,
+            followLibraryEntityIds: undefined,
             draftOrigin,
             userId: session.user?.userId,
         });
@@ -308,6 +313,8 @@ export const saveDataKeysUpdateIfExist  = async (
         await assertCanManageDataKeys(session.user, { allowApiKeyAuth: true, });
         return await _saveDataKeysUpdateIfExist({
             ...params,
+            keepAsImportedScriptIds: undefined,
+            followLibraryEntityIds: undefined,
             draftOrigin,
             userId: session.user?.userId,
         });

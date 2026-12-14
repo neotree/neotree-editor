@@ -11,6 +11,7 @@ import { _generateScreenAliases } from "../aliases/_aliases_save"
 import { removeHexCharacters } from "@/databases/utils"
 import { getPublishedEntityVersion } from "@/lib/changelog-rollback"
 import { buildDeleteChangeSnapshots } from "@/lib/changelog-publish"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 export async function _publishScreens(opts?: {
   scriptsIds?: string[]
@@ -20,6 +21,8 @@ export async function _publishScreens(opts?: {
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const { scriptsIds, screensIds } = { ...opts }
 
@@ -60,6 +63,7 @@ export async function _publishScreens(opts?: {
         where: and(
           isNotNull(screensDrafts.scriptId),
           !opts?.userId ? undefined : eq(screensDrafts.createdByUserId, opts.userId),
+          selectionWhere(screensDrafts.screenDraftId, opts?.selection?.screenDraftIds),
         ),
       })
       updates = _screensDrafts.filter((s) => s.screenId)
@@ -162,6 +166,7 @@ export async function _publishScreens(opts?: {
         scriptsIds?.length ? inArray(pendingDeletion.screenScriptId, scriptsIds) : undefined,
         screensIds?.length ? inArray(pendingDeletion.screenId, screensIds) : undefined,
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
       ),
       columns: { id: true, screenId: true },
       with: {

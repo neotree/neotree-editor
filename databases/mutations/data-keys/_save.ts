@@ -66,6 +66,13 @@ export type SaveDataKeysParams = {
     allowConfidentialDowngrade?: boolean;
     draftOrigin?: DataKeyDraftOrigin;
     propagatedDraftOrigin?: Extract<DataKeyDraftOrigin, "data_key_sync" | "import">;
+    /**
+     * Passed to _updateDataKeysRefs: scripts the references update leaves as they are, apart from
+     * confidentiality (an import's own scripts). Their conditions are not rewritten for renames either.
+     */
+    keepAsImportedScriptIds?: string[];
+    /** Passed to _updateDataKeysRefs: this editor's own entities in those scripts, which follow the library. */
+    followLibraryEntityIds?: string[];
     client?: DbOrTransaction;
     /**
      * Run the save, report what it would change in the scripts, then roll back.
@@ -286,6 +293,8 @@ async function saveDataKeysNow({
     userId,
     draftOrigin = "editor",
     propagatedDraftOrigin,
+    keepAsImportedScriptIds,
+    followLibraryEntityIds,
     client,
     dryRun,
     progressKey,
@@ -719,6 +728,8 @@ async function saveDataKeysNow({
                     userId,
                     draftOrigin: propagatedDraftOrigin || (draftOrigin === "import" ? "import" : "data_key_sync"),
                     matchUniqueKeysByDataKey: propagationMatchUniqueKeysByDataKey,
+                    keepAsImportedScriptIds,
+                    followLibraryEntityIds,
                     client: executor,
                     onProgress: (stage, done, total) => {
                         progress.step(stage);
@@ -758,7 +769,15 @@ async function saveDataKeysNow({
                 // The refs sync renamed field keys and option values in these
                 // scripts; bring their conditions along ($Old, $Parent = 'Old').
                 // Each rename is only applied where the script itself shows it.
-                const affectedScriptIds = (updateRefsRes.affected?.scripts || []).map((script) => script.scriptId).filter(Boolean);
+                // A script kept as imported is left out, unless the import kept some of this editor's own
+                // entities in it: they were renamed with the library, and their conditions must follow.
+                // (The rename evidence rule leaves the imported parts' text alone where it still means
+                // something.)
+                const keptAsImported = new Set(keepAsImportedScriptIds || []);
+                const followingLibrary = !!followLibraryEntityIds?.length;
+                const affectedScriptIds = (updateRefsRes.affected?.scripts || [])
+                    .map((script) => script.scriptId)
+                    .filter((scriptId) => !!scriptId && (followingLibrary || !keptAsImported.has(scriptId)));
                 if (nameRenames.length && affectedScriptIds.length) {
                     progress.step('conditions');
                     const conditionsRes = await _syncConditionRefsAfterReplacement({
