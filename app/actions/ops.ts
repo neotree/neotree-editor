@@ -8,7 +8,7 @@ import logger from "@/lib/logger"
 import { isAllowed } from "./is-allowed"
 import { getAuthenticatedUser } from "./get-authenticated-user"
 import { _clearPendingDeletion, _processPendingDeletion } from "@/databases/mutations/ops"
-import { _getPendingImportScriptsWithDrafts, _settlePendingScriptImports } from "@/databases/mutations/scripts/_script_import_sources"
+import { _countPendingImportDrafts, _getPendingImportScriptsWithDrafts, _settlePendingScriptImports } from "@/databases/mutations/scripts/_script_import_sources"
 import { clearContentSyncStatusCache, getOpenHotfixes, recordTargetFingerprints } from "@/lib/server/content-sync"
 import { normalizeContentSyncSettings, type ContentSyncSettings, type OpenHotfix } from "@/lib/content-sync"
 import * as opsQueries from "@/databases/queries/ops"
@@ -56,6 +56,7 @@ import {
 import { and, count, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm"
 import type { DbOrTransaction } from "@/databases/pg/db-client"
 import { parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
+import { _expandPublishSelection } from "@/databases/mutations/ops/_publish-selection"
 import { describeError } from "@/lib/server/db-errors";
 
 export type PendingDraftQueueScope = "all" | "mine"
@@ -1378,6 +1379,10 @@ export const countAllDrafts = async () => {
   }
 }
 
+// The condition and duplicate-key checks look at whole scripts (with all their drafts); with a selection they
+// can flag changes that were not selected.
+const WHOLE_SCRIPT_CHECK_NOTE = " (these checks look at whole scripts, so they can include changes you didn't select)"
+
 /**
  * Every selected change must still be queued and within reach: your own, unless an admin is acting on
  * everyone's (userId null). Otherwise the filters would just skip it and the editor would think it went out.
@@ -1537,9 +1542,21 @@ export async function publishData({
 
     // Publishing a selection: only the chosen drafts / queued deletions go out, the rest stay queued.
     // Checked here to fail fast, and again inside the transaction where no other publish/discard can interleave.
-    const selection = entryIds === undefined ? undefined : parseDraftSelection(entryIds)
+    let selection = entryIds === undefined ? undefined : parseDraftSelection(entryIds)
+    // What the selected changes need goes out with them (a never-published script, a new or renamed key, …),
+    // even when it is on another page of the queue; the publisher is told what was added.
+    let selectionAdditions: string[] = []
     if (selection) {
       await assertSelectionInScope(selection, userId, "published")
+      const expanded = await _expandPublishSelection({ selection, userId })
+      if (expanded.blocked.length) {
+        throw new Error([
+          "Nothing was published. The selected changes need these too, and they can't be published with them:",
+          ...expanded.blocked.map((line) => `• ${line}`),
+        ].join("<br />"))
+      }
+      selection = expanded.selection
+      selectionAdditions = expanded.added
       await assertSelectedChildrenHaveScripts(selection)
     }
 
@@ -1575,7 +1592,7 @@ export async function publishData({
       const more = ceGate.scripts.length - top.length
       if (more > 0) lines.push(`• …and ${more} more script${more === 1 ? "" : "s"}`)
       results.warnings = [
-        `${ceGate.scripts.length} script${ceGate.scripts.length === 1 ? "" : "s"} being published contain ${ceGate.totalFindings} conditional-expression issue${ceGate.totalFindings === 1 ? "" : "s"}. These will reach the mobile app as-is:`,
+        `${ceGate.scripts.length} script${ceGate.scripts.length === 1 ? "" : "s"} being published contain ${ceGate.totalFindings} conditional-expression issue${ceGate.totalFindings === 1 ? "" : "s"}. These will reach the mobile app as-is${selection ? WHOLE_SCRIPT_CHECK_NOTE : ""}:`,
         ...lines,
       ]
     }
@@ -1593,8 +1610,7 @@ export async function publishData({
       const headline = keyGate.totalBlocking
         ? `${keyGate.totalBlocking} field${keyGate.totalBlocking === 1 ? " uses a key that is" : "s use keys that are"} used more than once on the same screen. The app drops one field per duplicate and writes both answers to the same key:`
         : `${describeFieldKeyCollisionCounts(keyGate.totalsByKind).join(", ")}. Review before this reaches the app:`
-
-      results.warnings = [...(results.warnings || []), headline, ...lines]
+      results.warnings = [...(results.warnings || []), selection ? `${headline.replace(/:$/, "")}${WHOLE_SCRIPT_CHECK_NOTE}:` : headline, ...lines]
       results.blockingDetails = { ...(results.blockingDetails || {}), fieldKeyCollisions: keyGate }
     }
 
@@ -1661,8 +1677,10 @@ export async function publishData({
     // publish. Removed keys, changed types and removed options break sessions
     // already on devices and the data pipeline that reads them. Only what this
     // publish sends counts: the publisher's drafts and deletions (everyone's when scope is 1).
+    // With a selection, only the selected drafts and deletions (otherwise the check can miss a key that goes
+    // because an unselected draft "adds it back", or warn about removals that aren't going out).
     const contractDeletions = await db.query.pendingDeletion.findMany({
-      where: draftScopeFilter(pendingDeletion.createdByUserId),
+      where: and(draftScopeFilter(pendingDeletion.createdByUserId), selectionWhere(pendingDeletion.id, selection?.pendingDeletionIds)),
       columns: { scriptId: true, screenId: true, screenScriptId: true },
     })
     const ids = (values: (string | null)[]) => values.filter((id): id is string => !!id)
@@ -1676,7 +1694,17 @@ export async function publishData({
       const screensOf = (returnDraftsIfExist: boolean) =>
         scriptsQueries._getScreens({ scriptsIds: contractScope, returnDraftsIfExist, includePendingDeletion: true })
       const [liveScreens, withDrafts] = await Promise.all([screensOf(false), screensOf(true)])
-      const publishedDrafts = withDrafts.data.filter((s) => s.isDraft && (!userId || s.draftCreatedByUserId === userId))
+      // Selected screen drafts, by the screen they are a draft of (screenId; a new screen's draft id is its screenId).
+      const selectedScreenIds = !selection ? null : new Set(
+        (selection.screenDraftIds.length
+          ? await db.select({ screenId: screensDrafts.screenId, screenDraftId: screensDrafts.screenDraftId, data: screensDrafts.data })
+            .from(screensDrafts).where(inArray(screensDrafts.screenDraftId, selection.screenDraftIds))
+          : []
+        ).flatMap((row) => [row.screenId, row.screenDraftId, (row.data as { screenId?: string } | null)?.screenId]).filter(Boolean) as string[],
+      )
+      const publishedDrafts = withDrafts.data.filter((s) => s.isDraft
+        && (!userId || s.draftCreatedByUserId === userId)
+        && (!selectedScreenIds || selectedScreenIds.has(`${s.screenId}`)))
       const nextScreens = screensAfterPublish(liveScreens.data, publishedDrafts, deleted)
       const contractChanges = diffDataContracts(buildDataContract(liveScreens.data), buildDataContract(nextScreens))
       const titles = new Map(nextScreens.concat(liveScreens.data).map((s) => [s.scriptId, s.scriptTitle]))
@@ -1689,6 +1717,14 @@ export async function publishData({
         results.blockingDetails = { ...(results.blockingDetails || {}), dataContract }
         return results
       }
+    }
+
+    if (selectionAdditions.length) {
+      results.warnings = [
+        ...(results.warnings || []),
+        "Also published, because the selected changes need them:",
+        ...selectionAdditions.map((line) => `• ${line}`),
+      ]
     }
 
     await runContentTransaction({ label: await describeWriter('a publish', publisherUserId) }, async (tx) => {
@@ -1712,6 +1748,8 @@ export async function publishData({
       }
       // Imports whose drafts this publish can publish (see _settlePendingScriptImports below).
       const importsWithDraftsBefore = await _getPendingImportScriptsWithDrafts(tx)
+      // Publishing a selection can take only part of an import: counted so settling can tell.
+      const importQueueBefore = selection ? await _countPendingImportDrafts(tx) : undefined
 
       const publishConfigKeys = await configKeysMutations._publishConfigKeys({
         userId,
@@ -1819,6 +1857,7 @@ export async function publishData({
       const settled = await _settlePendingScriptImports({
         outcome: "published",
         withDraftsBeforePublish: importsWithDraftsBefore,
+        queuedBefore: importQueueBefore,
         client: tx,
       })
       promotedImportScriptIds = settled.promotedScriptIds || []
@@ -1923,6 +1962,8 @@ export async function discardDrafts({
         await assertSelectionInScope(selection, userId, "discarded", tx)
         await detachUnselectedChildrenOfPublishedScripts(selection, tx)
       }
+      // Discarding a selection can take only part of an import: counted so settling can tell.
+      const importQueueBefore = selection ? await _countPendingImportDrafts(tx) : undefined
 
       await tx.delete(configKeysDrafts).where(and(byUser(configKeysDrafts.createdByUserId), selectionWhere(configKeysDrafts.configKeyDraftId, selection?.configKeyDraftIds)))
       await tx.delete(hospitalsDrafts).where(and(byUser(hospitalsDrafts.createdByUserId), selectionWhere(hospitalsDrafts.hospitalDraftId, selection?.hospitalDraftIds)))
@@ -1940,8 +1981,9 @@ export async function discardDrafts({
 
       // Their drafts are gone, so data key operations that made them never happened.
       await dataKeysMutations._settleDataKeyOperations({ outcome: "discarded", userId, onlyIfCleared: !!selection, client: tx })
-      // An import whose drafts were all discarded is forgotten; the previous import stays the base.
-      await _settlePendingScriptImports({ outcome: "discarded", client: tx })
+      // An import whose drafts were all discarded is forgotten; the previous import stays the base. One that
+      // already went out in part is settled as published instead.
+      await _settlePendingScriptImports({ outcome: "discarded", queuedBefore: importQueueBefore, client: tx })
     })
 
     if (affectedScriptIds.size) void recomputeScriptsConditionErrors(Array.from(affectedScriptIds))

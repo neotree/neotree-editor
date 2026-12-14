@@ -243,19 +243,49 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
 
   // Selecting changes to publish / discard on their own. Same rule as the top bar's Publish and Discard buttons.
   const { viewOnly } = useAppContext()
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const queryKey = searchParams?.toString() || ""
+  // The queue is paginated on the server, so the ticked entries themselves are kept (not just their ids):
+  // a selection survives moving between pages and is only cleared when the filters change what is listed.
+  const [selected, setSelected] = useState<Map<string, PendingDraftQueueEntry>>(() => new Map())
+  const filtersKey = useMemo(() => {
+    const params = new URLSearchParams(searchParams?.toString() || "")
+    params.delete("page")
+    params.delete("pageSize")
+    params.sort()
+    return params.toString()
+  }, [searchParams])
 
   useEffect(() => {
-    setSelectedIds(new Set())
-  }, [queryKey])
+    setSelected(new Map())
+  }, [filtersKey])
+
+  // Entries that left the queue (published or discarded elsewhere) are only dropped when they would be listed
+  // on this page; the server refuses anything selected that is no longer queued.
+  useEffect(() => {
+    setSelected((previous) => {
+      if (!previous.size) return previous
+      let changed = false
+      const next = new Map(previous)
+      entries.forEach((entry) => {
+        if (next.has(entry.id)) {
+          next.set(entry.id, entry)
+          changed = true
+        }
+      })
+      return changed ? next : previous
+    })
+  }, [entries])
+
+  const selectedIds = useMemo(() => new Set(selected.keys()), [selected])
+  const setSelectedIds = useCallback((ids: Set<string>) => {
+    setSelected((previous) => new Map(Array.from(previous.entries()).filter(([id]) => ids.has(id))))
+  }, [])
 
   const toggleEntries = useCallback(
     (toggled: PendingDraftQueueEntry[], checked: boolean) => {
-      setSelectedIds((previous) => {
-        const next = new Set(previous)
+      setSelected((previous) => {
+        const next = new Map(previous)
         toggled.forEach((entry) => {
-          if (checked) next.add(entry.id)
+          if (checked) next.set(entry.id, entry)
           else next.delete(entry.id)
         })
         return next
@@ -268,10 +298,11 @@ export function DraftReviewWorkspace({ entries, summary, meta }: Props) {
     ? undefined
     : { isSelected: (entry) => selectedIds.has(entry.id), toggleEntries }
 
-  const selectedEntries = useMemo(() => entries.filter((entry) => selectedIds.has(entry.id)), [entries, selectedIds])
+  const selectedEntries = useMemo(() => Array.from(selected.values()), [selected])
 
   // A change of a never-published script can only be published together with the script, so publishing adds
-  // the script. Discarding does not: it removes exactly what was ticked.
+  // the script. Discarding does not: it removes exactly what was ticked. When the script is not on a page seen
+  // in this selection, the server adds it (and says so).
   const addedScripts = useMemo(() => {
     const added = new Map<string, PendingDraftQueueEntry>()
     selectedEntries.forEach((entry) => {

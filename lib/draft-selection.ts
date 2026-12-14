@@ -106,3 +106,31 @@ export function selectionWhere(column: Column | SQL, ids: (string | number)[] | 
   if (!ids.length) return sql`false`
   return inArray(column as Column, ids)
 }
+
+/**
+ * The data keys a script, screen, diagnosis or problem draft points at: every `keyId` anywhere in it (the
+ * screen's own key, its items, its fields and their items, a diagnosis or problem key, …).
+ */
+export function collectReferencedKeyIds(value: unknown, into: Set<string> = new Set()): Set<string> {
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectReferencedKeyIds(item, into))
+  } else if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "keyId" && typeof item === "string" && item.trim()) into.add(item.trim())
+      else collectReferencedKeyIds(item, into)
+    }
+  }
+  return into
+}
+
+/** Adds ids to a selection list; returns true when anything was new. */
+export function addToSelection<T extends string | number>(list: T[], ids: T[]): boolean {
+  let added = false
+  for (const id of ids) {
+    if (!list.includes(id)) {
+      list.push(id)
+      added = true
+    }
+  }
+  return added
+}

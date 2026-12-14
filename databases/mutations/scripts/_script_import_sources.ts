@@ -124,10 +124,12 @@ export async function _recordScriptImport({
     }
 }
 
-/** Scripts (of the given ids) that still have drafts or queued deletions. */
-export async function _getScriptsWithDrafts(scriptIds: string[], client?: DbOrTransaction) {
+/** For each script (of the given ids): how many drafts and queued deletions it still has. */
+export async function _countScriptDrafts(scriptIds: string[], client?: DbOrTransaction) {
     const executor = client || db;
-    if (!scriptIds.length) return new Set<string>();
+    const counts = new Map<string, number>();
+    if (!scriptIds.length) return counts;
+    const wanted = new Set(scriptIds);
     const rows = await Promise.all([
         executor.select({ a: scriptsDrafts.scriptId, b: scriptsDrafts.scriptDraftId }).from(scriptsDrafts)
             .where(or(inArray(scriptsDrafts.scriptId, scriptIds), inArray(scriptsDrafts.scriptDraftId, scriptIds))),
@@ -146,9 +148,30 @@ export async function _getScriptsWithDrafts(scriptIds: string[], client?: DbOrTr
                 inArray(pendingDeletion.scriptId, scriptIds),
             )),
     ]);
-    const out = new Set<string>();
-    rows.flat().forEach((row: Record<string, string | null>) => Object.values(row).forEach((id) => { if (id) out.add(id); }));
-    return out;
+    rows.flat().forEach((row: Record<string, string | null>) => {
+        // one row counts once for each script it belongs to
+        new Set(Object.values(row).filter((id): id is string => !!id && wanted.has(id)))
+            .forEach((id) => counts.set(id, (counts.get(id) || 0) + 1));
+    });
+    return counts;
+}
+
+/** Scripts (of the given ids) that still have drafts or queued deletions. */
+export async function _getScriptsWithDrafts(scriptIds: string[], client?: DbOrTransaction) {
+    const counts = await _countScriptDrafts(scriptIds, client);
+    return new Set(Array.from(counts.keys()));
+}
+
+/**
+ * For each script with an unsettled import: how many drafts and queued deletions it has. Read before a
+ * selective publish or discard, so that settling can tell an import that went out (or was discarded) in part.
+ */
+export async function _countPendingImportDrafts(client?: DbOrTransaction) {
+    const executor = client || db;
+    const pending = await executor.select({ targetScriptId: scriptImportSources.targetScriptId })
+        .from(scriptImportSources)
+        .where(isNotNull(scriptImportSources.pendingSnapshot));
+    return _countScriptDrafts(pending.map(p => p.targetScriptId), executor);
 }
 
 /**
@@ -168,15 +191,24 @@ export async function _getPendingImportScriptsWithDrafts(client?: DbOrTransactio
  * next import, with this editor's copy as that import left it. An import whose drafts were already gone before the
  * publish (undone one by one) never went live, so it is forgotten, like a discarded one.
  * After a discard: an import whose drafts are all gone is forgotten (the previous base still applies).
+ *
+ * Selective publish / discard (`queuedBefore`): an import that still has drafts but lost some here is marked as
+ * having gone out (or been discarded) in part. Once its last drafts go, one that went out in part becomes the
+ * base even if those last drafts are discarded: part of it is live. And one that lost drafts to a discard takes
+ * this editor's published copy as its target, so what was discarded counts as this editor's own choice, not as
+ * something the import brought in.
  */
 export async function _settlePendingScriptImports({
     outcome,
     withDraftsBeforePublish,
+    queuedBefore,
     client,
 }: {
     outcome: 'published' | 'discarded';
     /** From _getPendingImportScriptsWithDrafts, read before publishing. Without it, every settled import is promoted. */
     withDraftsBeforePublish?: Set<string>;
+    /** From _countPendingImportDrafts, read before a selective publish or discard (in the same transaction). */
+    queuedBefore?: Map<string, number>;
     client?: DbOrTransaction;
 }): Promise<{ success: boolean; errors?: string[]; promotedScriptIds?: string[] }> {
     const executor = client || db;
@@ -187,21 +219,39 @@ export async function _settlePendingScriptImports({
         if (!pending.length) return { success: true, promotedScriptIds: [] };
         const promotedScriptIds: string[] = [];
 
-        const withDrafts = await _getScriptsWithDrafts(pending.map(p => p.targetScriptId), executor);
+        const left = await _countScriptDrafts(pending.map(p => p.targetScriptId), executor);
 
         for (const row of pending) {
-            if (withDrafts.has(row.targetScriptId)) continue;
-            const published = outcome === 'published' &&
+            const partial = row.pendingSnapshot!.partial || {};
+            const remaining = left.get(row.targetScriptId) || 0;
+
+            if (remaining > 0) {
+                if (queuedBefore && remaining < (queuedBefore.get(row.targetScriptId) || 0)) {
+                    const mark = outcome === 'published' ? 'published' : 'discarded';
+                    if (!partial[mark]) {
+                        await executor.update(scriptImportSources)
+                            .set({ pendingSnapshot: { ...row.pendingSnapshot!, partial: { ...partial, [mark]: true } } })
+                            .where(eq(scriptImportSources.id, row.id));
+                    }
+                }
+                continue;
+            }
+
+            const publishedNow = outcome === 'published' &&
                 (!withDraftsBeforePublish || withDraftsBeforePublish.has(row.targetScriptId));
+            const published = publishedNow || !!partial.published;
+            // Some of the import never went out (discarded, or undone before this publish): what is live is
+            // this editor's published copy, so that is the target, not the copy the import's drafts made.
+            const recapture = !!partial.discarded || !publishedNow;
             await executor
                 .update(scriptImportSources)
                 .set(published
                     ? {
-                        baseSnapshot: {
+                        baseSnapshot: (({ partial: _partial, ...snapshot }) => snapshot)({
                             ...row.pendingSnapshot!,
                             // recorded with the import; a pending record from before that is captured now
-                            target: row.pendingSnapshot!.target || await captureTargetSnapshot(row.targetScriptId, executor),
-                        },
+                            target: (!recapture && row.pendingSnapshot!.target) || await captureTargetSnapshot(row.targetScriptId, executor),
+                        }),
                         pendingSnapshot: null,
                         pendingByUserId: null,
                         sourceFingerprint: row.pendingSourceFingerprint,

@@ -4,7 +4,8 @@ import { resolve } from "node:path"
 
 import { PgDialect } from "drizzle-orm/pg-core"
 
-import { countDraftSelection, emptyDraftSelection, parseDraftSelection, selectionWhere } from "../lib/draft-selection"
+import { addToSelection, collectReferencedKeyIds, countDraftSelection, emptyDraftSelection, parseDraftSelection, selectionWhere } from "../lib/draft-selection"
+import { operationWrittenRowIds } from "../databases/mutations/data-keys/_merge-snapshot"
 import { pendingDeletion, scriptsDrafts } from "../databases/pg/schema"
 
 // --- parsing pending-draft-queue entry ids ---------------------------------------------------------
@@ -159,5 +160,66 @@ assert.ok(publishTx.indexOf(`assertSelectionInScope(selection, userId, "publishe
 assert.ok(publishTx.includes("assertSelectedChildrenHaveScripts(selection, tx)"), "publish re-checks new scripts inside the transaction")
 const discardTx = discardBody.slice(discardBody.indexOf("runContentTransaction("))
 assert.ok(discardTx.includes(`assertSelectionInScope(selection, userId, "discarded", tx)`), "discard re-checks the selection inside the transaction")
+
+// --- review fixes (PR #275) -------------------------------------------------------------------------
+
+// Keys a draft depends on: every keyId, at any depth.
+assert.deepEqual(
+  Array.from(collectReferencedKeyIds({
+    keyId: "screen-key",
+    items: [{ keyId: "opt-1" }, { keyId: "" }],
+    fields: [{ keyId: "field-key", items: [{ keyId: "opt-2" }] }],
+    condition: "$keyId = 1",
+  })).sort(),
+  ["field-key", "opt-1", "opt-2", "screen-key"],
+)
+const ids = ["a"]
+assert.equal(addToSelection(ids, ["a", "b"]), true)
+assert.deepEqual(ids, ["a", "b"])
+assert.equal(addToSelection(ids, ["b"]), false)
+
+// An operation's own rows: new or changed by it. Drafts that were already there untouched are not its own.
+const empty = { scriptsDrafts: [], screensDrafts: [], diagnosesDrafts: [], problemsDrafts: [], dataKeysDrafts: [], pendingDeletion: [] }
+const written = operationWrittenRowIds({
+  scope: { scriptIds: ["s"], dataKeyIds: [], dataKeyUniqueKeys: [] },
+  before: { ...empty, screensDrafts: [{ id: 1, data: { title: "unrelated" } }, { id: 2, data: { title: "old" } }] },
+  after: { ...empty, screensDrafts: [{ id: 1, data: { title: "unrelated" } }, { id: 2, data: { title: "renamed" } }, { id: 3, data: { title: "new" } }] },
+})!
+assert.deepEqual(Array.from(written.screensDrafts).sort(), [2, 3], "the untouched draft (id 1) is not the operation's")
+assert.equal(operationWrittenRowIds({ scope: { scriptIds: [], dataKeyIds: [], dataKeyUniqueKeys: [] } } as any), null, "older records fall back")
+
+// 1. Imports that went out (or were discarded) in part.
+const importsSource = readFileSync(resolve(process.cwd(), "databases/mutations/scripts/_script_import_sources.ts"), "utf8")
+assert.match(opsSource, /queuedBefore: importQueueBefore,/, "a selective publish tells import settling what was queued before")
+assert.match(opsSource, /_settlePendingScriptImports\(\{ outcome: "discarded", queuedBefore: importQueueBefore/, "so does a selective discard")
+assert.match(importsSource, /partial: \{ \.\.\.partial, \[mark\]: true \}/, "an import that lost some drafts is marked as partly published / discarded")
+assert.match(importsSource, /const published = publishedNow \|\| !!partial\.published/, "an import that went out in part is never forgotten")
+assert.match(importsSource, /const recapture = !!partial\.discarded \|\| !publishedNow/, "an import that lost drafts to a discard takes the live copy as its target")
+
+// 2. Operation counts only cover the rows the operation wrote.
+assert.match(mergeHistorySource, /operationWrittenRowIds\(/)
+
+// 3. No Undo once part of an operation went out.
+const snapshotSource = readFileSync(resolve(process.cwd(), "databases/mutations/data-keys/_merge-snapshot.ts"), "utf8")
+assert.match(snapshotSource, /partialReleases\.length\) return false/, "a partly published operation is not revertible")
+
+// 4. The data contract check only counts what this publish sends.
+assert.match(publishBody, /selectionWhere\(pendingDeletion\.id, selection\?\.pendingDeletionIds\)\),\s*columns: \{ scriptId: true, screenId: true, screenScriptId: true \}/, "contract deletions are the selected ones")
+assert.match(publishBody, /!selectedScreenIds \|\| selectedScreenIds\.has/, "contract drafts are the selected ones")
+
+// 5, 7, 8. What the selection needs is added on the server (and the publisher is told), not refused.
+assert.match(publishBody, /_expandPublishSelection\(\{ selection, userId \}\)/)
+assert.match(publishBody, /Also published, because the selected changes need them:/)
+const expandSource = readFileSync(resolve(process.cwd(), "databases/mutations/ops/_publish-selection.ts"), "utf8")
+assert.match(expandSource, /never published, its changes need it/, "a never-published parent script is added")
+assert.match(expandSource, /keyNeedsPublishing\(key\)/, "new or renamed keys the selection uses are added")
+assert.match(expandSource, /row\.origin !== 'data_key_sync'/, "drafts a selected key cascaded into are added")
+assert.match(expandSource, /its deletion is selected/, "a selected script deletion takes the script's other changes")
+
+// 6. The whole-script checks say so when publishing a selection.
+assert.match(opsSource, /WHOLE_SCRIPT_CHECK_NOTE/)
+
+// 8. The selection survives paging.
+assert.match(workspaceSource, /params\.delete\("page"\)/, "changing page does not clear the selection")
 
 console.log("draft-selection: ok")

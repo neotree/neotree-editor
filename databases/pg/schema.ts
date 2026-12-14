@@ -1745,6 +1745,12 @@ export type ScriptImportSnapshot = {
    * changed nothing that needed publishing): the other half of the merge base (lib/import-merge.ts).
    */
   target?: ScriptImportTargetSnapshot | null
+  /**
+   * Set while the import is pending, when only some of its drafts were published or discarded (selective
+   * publish / discard): once its last drafts go, an import that went out in part is settled as published,
+   * never forgotten, and one that lost drafts to a discard takes this editor's published copy as its target.
+   */
+  partial?: { published?: boolean; discarded?: boolean }
 }
 
 export type ScriptImportTargetSnapshot = {

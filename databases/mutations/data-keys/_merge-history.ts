@@ -10,6 +10,7 @@ import { appendChangeReason, dataKeyOperationChangeReason } from '@/lib/data-key
 import { getDuplicateGroupKey } from '@/lib/data-key-merge-plan';
 import {
     captureMergeDraftRows,
+    operationWrittenRowIds,
     restoreMergeDraftRows,
     sameMergeDraftRows,
     type MergeDraftRows,
@@ -108,7 +109,8 @@ export async function _settleDataKeyOperations({
     dataVersion?: number | null;
     /**
      * Publishing or discarding a selection: settle only the operations none of whose drafts or queued
-     * deletions are left. The others keep their snapshot and stay revertible.
+     * deletions are left. The others stay applied until their last drafts go, but can no longer be reverted:
+     * their drafts no longer match the snapshot (and isMergeRevertible refuses once part has gone out).
      */
     onlyIfCleared?: boolean;
     /**
@@ -242,9 +244,16 @@ async function operationQueueCounts({ where, client }: { where: ReturnType<typeo
             dataKeyUniqueKeys: recorded?.dataKeyUniqueKeys || [],
         };
         const rows = await captureMergeDraftRows(client, scope);
-        // The operation wrote its drafts as the user who ran it; other people's drafts in the same scripts don't hold it.
-        const mine = (list: Record<string, any>[]) => list.filter((row) => !record.createdByUserId || row.createdByUserId === record.createdByUserId);
-        const remaining = (Object.keys(rows) as (keyof MergeDraftRows)[]).reduce((total, name) => total + mine(rows[name] || []).length, 0);
+        // Only the rows the operation itself wrote count (its snapshot, by id): other drafts in the same scripts,
+        // even its creator's, are not part of it, so publishing or discarding them neither releases it in part
+        // nor keeps it open.
+        const written = operationWrittenRowIds(asObject(record.snapshot) as Partial<MergeSnapshot>);
+        // Older records without both captures: the operation wrote its drafts as the user who ran it.
+        const ours = (name: keyof MergeDraftRows, row: Record<string, any>) => written
+            ? written[name].has(Number(row.id))
+            : (!record.createdByUserId || row.createdByUserId === record.createdByUserId);
+        const remaining = (Object.keys(rows) as (keyof MergeDraftRows)[])
+            .reduce((total, name) => total + (rows[name] || []).filter((row) => ours(name, row)).length, 0);
         counts.set(record.mergeId, remaining);
     }
     return counts;
