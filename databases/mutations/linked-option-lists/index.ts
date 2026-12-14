@@ -510,9 +510,9 @@ export type LinkedOptionListGroupStatus = {
   mismatches: LinkedListMismatch[]
 }
 
-/** Every group with its lists as they are now (drafts included) and the lists that don't match. */
-export async function _getLinkedOptionListsStatus(client: DbOrTransaction = db): Promise<LinkedOptionListGroupStatus[]> {
-  const groups = await _getLinkedOptionListGroups(client)
+/** Every group (or only `groupIds`) with its lists as they are now (drafts included) and the lists that don't match. */
+export async function _getLinkedOptionListsStatus(client: DbOrTransaction = db, groupIds?: string[]): Promise<LinkedOptionListGroupStatus[]> {
+  const groups = (await _getLinkedOptionListGroups(client)).filter((group) => !groupIds || groupIds.includes(group.groupId))
   const result: LinkedOptionListGroupStatus[] = []
   for (const group of groups) {
     const lists: LinkedListDetails[] = []

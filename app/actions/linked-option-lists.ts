@@ -180,6 +180,7 @@ export async function saveLinkedOptionListGroup(params: {
             if (!member) throw new Error('One of the lists is not recognised');
             if (!members.some((m) => linkedMemberKey(m) === linkedMemberKey(member))) members.push(member);
         }
+        if (members.length < 2) throw new Error('Link at least two lists');
         for (const member of members) {
             const details = await _readLinkedList(member);
             if (details.missing) throw new Error(`"${details.title}" no longer exists`);
@@ -264,7 +265,8 @@ export async function getLinkedListNotices(members: unknown[]): Promise<Record<s
 
         const groups = (await _getLinkedOptionListGroups()).filter((g) => g.members.some((m) => wanted.has(linkedMemberKey(m))));
         if (!groups.length) return notices;
-        const status = (await _getLinkedOptionListsStatus()).filter((s) => groups.some((g) => g.groupId === s.group.groupId));
+        // only the groups these lists are in: reading every list of every group for one notice is wasted work
+        const status = await _getLinkedOptionListsStatus(undefined, groups.map((g) => g.groupId));
         const allKeys = Array.from(new Set(status.flatMap((s) => s.lists.flatMap((l) => l.options))));
         const keys = allKeys.length ? (await _getDataKeys({ uniqueKeys: allKeys, returnDraftsIfExist: true })).data : [];
         const labelOf = new Map(keys.map((k) => [k.uniqueKey, k.label || k.name]));

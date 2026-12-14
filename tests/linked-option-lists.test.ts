@@ -148,4 +148,9 @@ assert.match(dataKeySave, /if \(params\.dryRun \|\| params\.syncLinkedLists === 
 const merge = read("databases/mutations/data-keys/_merge.ts")
 assert.equal((merge.match(/syncLinkedLists: false/g) || []).length, 2, "both key saves of a merge skip the linked lists")
 
+// A notice only reads the groups it is about; a group needs two lists.
+const actions = read("app/actions/linked-option-lists.ts")
+assert.match(actions, /_getLinkedOptionListsStatus\(undefined, groups\.map\(\(g\) => g\.groupId\)\)/)
+assert.match(actions, /if \(members\.length < 2\) throw new Error\('Link at least two lists'\)/)
+
 console.log("linked-option-lists: ok")
