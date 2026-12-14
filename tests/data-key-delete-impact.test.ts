@@ -108,4 +108,29 @@ const unused = byUniqueKey.get("unused_key")
 assert.ok(unused, "unused_key should be in the impact result")
 assert.equal(unused.scripts.length, 0, "unused_key has no script usage")
 
+// Standalone options are mostly used as diagnosis and problem symptoms: every
+// one of those occurrences must be listed before a delete or replace.
+{
+  const optionKeys = [
+    { uuid: "opt-1", uniqueKey: "fever", name: "Fever", label: "Fever", dataType: "diagnosis_symptom_option", options: [] },
+  ] as any[]
+  const symptomImpact = buildDataKeysDeleteImpact({
+    dataKeys: optionKeys,
+    screens: [],
+    diagnoses: [{
+      scriptId: "script-1", scriptTitle: "Script One", diagnosisId: "diag-1", name: "Sepsis", keyId: "sepsis",
+      symptoms: [{ symptomId: "sym-1", keyId: "fever", key: "Fever", name: "Fever" }],
+    }] as any[],
+    problems: [{
+      scriptId: "script-2", scriptTitle: "Script Two", problemId: "prob-1", name: "Hypothermia", keyId: "hypothermia",
+      symptoms: [{ keyId: "fever", key: "Fever", name: "Fever" }, { keyId: "other", name: "Other" }],
+    }] as any[],
+    dataKeysIds: ["opt-1"],
+  })
+  const fever = symptomImpact[0]
+  assert.deepEqual(fever.scripts.map((s) => s.scriptId).sort(), ["script-1", "script-2"], "diagnosis and problem symptoms both count")
+  const problemUsage = fever.scripts.find((s) => s.scriptId === "script-2")!.usages
+  assert.deepEqual(problemUsage, [{ label: "Hypothermia > Fever", href: "/script/script-2/problem/prob-1" }], "the problem symptom is named and linked")
+}
+
 console.log("data key delete impact tests passed")

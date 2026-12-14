@@ -121,6 +121,7 @@ export async function _publishScripts({
         ...s.data,
         scriptId: s.data.scriptId,
         version: getPublishedEntityVersion({ currentVersion: s.data.version, isCreate: true }),
+        createdAt: s.createdAt,
       }))
 
       const insertedRows = await executor.insert(scripts).values(insertData).returning()

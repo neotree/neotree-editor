@@ -124,6 +124,8 @@ export async function _getScripts(
                     data: scriptsDrafts.data,
                     createdByUserId: scriptsDrafts.createdByUserId,
                     archived: scriptsDrafts.archived,
+                    createdAt: scriptsDrafts.createdAt,
+                    updatedAt: scriptsDrafts.updatedAt,
                 },
                 hospitalName: hospitals.name,
             })
@@ -196,6 +198,8 @@ export async function _getScripts(
                 isDeleted: false,
                 isArchived: s.archived,
                 draftCreatedByUserId: s.createdByUserId,
+                createdAt: s.data.createdAt || s.createdAt,
+                updatedAt: s.updatedAt,
             } as GetScriptsResults['data'][0])))
         ]
             .sort((a, b) => a.position - b.position)
@@ -255,6 +259,8 @@ export async function _getScript(
             columns: {
                 data: true,
                 createdByUserId: true,
+                createdAt: true,
+                updatedAt: true,
             },
         }) : undefined;
 
@@ -281,6 +287,8 @@ export async function _getScript(
                 draft: {
                     data: scriptsDrafts.data,
                     createdByUserId: scriptsDrafts.createdByUserId,
+                    createdAt: scriptsDrafts.createdAt,
+                    updatedAt: scriptsDrafts.updatedAt,
                 },
                 hospitalName: hospitals.name,
             })
@@ -309,6 +317,8 @@ export async function _getScript(
 
         responseData = !data ? null : {
             ...data,
+            createdAt: data.createdAt || draft?.createdAt,
+            updatedAt: draft?.updatedAt || data.updatedAt,
             draftCreatedByUserId: draft?.createdByUserId,
             isDraft: !!draft?.data,
             isDeleted: false,
