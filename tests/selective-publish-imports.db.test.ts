@@ -147,6 +147,16 @@ async function main() {
     assert.equal((await record()).pendingSnapshot?.partial?.published, true, "older records fall back to the script's drafts")
     await drop(a)
 
+    // 5. An import that recorded no rows of its own (its drafts came from the cascade it ran) counts every
+    //    draft of the script too: publishing them publishes the import instead of forgetting it.
+    c = await addScreenDraft("editor", "cascade-made C")
+    await startImport(snapshot({ rows: await captureImportRows(scriptId) }))
+    assert.equal((await record()).pendingSnapshot?.rows?.screenDraftIds.length, 0)
+    await take("published", c)
+    settled = await record()
+    assert.equal(settled.pendingSnapshot, null)
+    assert.ok(settled.baseSnapshot, "an import without rows of its own is published with its script's drafts")
+
     console.log("selective-publish-imports db: ok")
   } finally {
     await drop(...created)
