@@ -99,6 +99,26 @@ function canonical(value: unknown): unknown {
     return value;
 }
 
+/**
+ * The rows an operation wrote: those in its `after` capture that were not already in `before` exactly as they
+ * are (new rows, and rows it changed), by table and id. Rows that were in the scope already and that the
+ * operation left alone (someone's other drafts in the same scripts) are not its own.
+ * Null for a snapshot without both captures (older records).
+ */
+export function operationWrittenRowIds(snapshot: Partial<MergeSnapshot> | null | undefined): Record<keyof MergeDraftRows, Set<number>> | null {
+    if (!snapshot?.after || !snapshot?.before) return null;
+    const written = {} as Record<keyof MergeDraftRows, Set<number>>;
+    for (const name of Object.keys(TABLES) as (keyof MergeDraftRows)[]) {
+        const before = new Map((snapshot.before[name] || []).map((row) => [Number(row.id), JSON.stringify(canonical(row))]));
+        written[name] = new Set(
+            (snapshot.after[name] || [])
+                .filter((row) => before.get(Number(row.id)) !== JSON.stringify(canonical(row)))
+                .map((row) => Number(row.id)),
+        );
+    }
+    return written;
+}
+
 /** True when both captures hold the same rows (same content, whatever the key order). */
 export function sameMergeDraftRows(a: MergeDraftRows, b: MergeDraftRows) {
     return (Object.keys(TABLES) as (keyof MergeDraftRows)[])
@@ -148,6 +168,9 @@ export type MergeSnapshot = {
  */
 export async function isMergeRevertible(snapshot: MergeSnapshot | null | undefined) {
     if (!snapshot?.scope || !snapshot.after || !snapshot.before) return false;
+    // Part of it already went out in a selective publish: reverting could only undo the rest.
+    if (Array.isArray((snapshot as MergeSnapshot & { partialReleases?: unknown[] }).partialReleases)
+        && (snapshot as MergeSnapshot & { partialReleases: unknown[] }).partialReleases.length) return false;
     const current = await captureMergeDraftRows(db, snapshot.scope);
     return sameMergeDraftRows(current, snapshot.after);
 }

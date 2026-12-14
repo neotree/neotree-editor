@@ -10,6 +10,7 @@ import { v4 } from "uuid"
 import { removeHexCharacters } from "@/databases/utils"
 import { getPublishedEntityVersion } from "@/lib/changelog-rollback"
 import { buildDeleteChangeSnapshots } from "@/lib/changelog-publish"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 export async function _publishDiagnoses(opts?: {
   scriptsIds?: string[]
@@ -19,6 +20,8 @@ export async function _publishDiagnoses(opts?: {
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const { scriptsIds, diagnosesIds } = { ...opts }
 
@@ -54,6 +57,7 @@ export async function _publishDiagnoses(opts?: {
         where: and(
           isNotNull(diagnosesDrafts.scriptId),
           !opts?.userId ? undefined : eq(diagnosesDrafts.createdByUserId, opts.userId),
+          selectionWhere(diagnosesDrafts.diagnosisDraftId, opts?.selection?.diagnosisDraftIds),
         ),
       })
       updates = _diagnosesDrafts.filter((s) => s.diagnosisId)
@@ -146,12 +150,18 @@ export async function _publishDiagnoses(opts?: {
       })))
     }
 
-    await executor.delete(diagnosesDrafts).where(!opts?.userId ? undefined : eq(diagnosesDrafts.createdByUserId, opts.userId))
+    await executor.delete(diagnosesDrafts).where(and(
+      !opts?.userId ? undefined : eq(diagnosesDrafts.createdByUserId, opts.userId),
+      // A selection only removes what was just published: drafts of a never-published script stay.
+      !opts?.selection ? undefined : isNotNull(diagnosesDrafts.scriptId),
+      selectionWhere(diagnosesDrafts.diagnosisDraftId, opts?.selection?.diagnosisDraftIds),
+    ))
 
     let deleted = await executor.query.pendingDeletion.findMany({
       where: and(
         isNotNull(pendingDeletion.diagnosisId),
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
       ),
       columns: { diagnosisId: true },
       with: {
@@ -229,6 +239,7 @@ export async function _publishDiagnoses(opts?: {
         and(
           or(isNotNull(pendingDeletion.diagnosisId), isNotNull(pendingDeletion.diagnosisDraftId)),
           !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+          selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
         ),
       )
 

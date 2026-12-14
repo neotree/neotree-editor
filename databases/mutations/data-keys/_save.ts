@@ -66,6 +66,13 @@ export type SaveDataKeysParams = {
     allowConfidentialDowngrade?: boolean;
     draftOrigin?: DataKeyDraftOrigin;
     propagatedDraftOrigin?: Extract<DataKeyDraftOrigin, "data_key_sync" | "import">;
+    /**
+     * Passed to _updateDataKeysRefs: scripts the references update leaves as they are, apart from
+     * confidentiality (an import's own scripts). Their conditions are not rewritten for renames either.
+     */
+    keepAsImportedScriptIds?: string[];
+    /** Passed to _updateDataKeysRefs: this editor's own entities in those scripts, which follow the library. */
+    followLibraryEntityIds?: string[];
     client?: DbOrTransaction;
     /**
      * Run the save, report what it would change in the scripts, then roll back.
@@ -73,6 +80,12 @@ export type SaveDataKeysParams = {
      * they can be previewed and reverted.
      */
     dryRun?: boolean;
+    /**
+     * Whether linked option lists (NEOAPP-1606) follow this save. Default yes for editor saves. A data key
+     * operation (merge) turns it off: it is reverted from a snapshot of its own scope only, and copies made in
+     * other lists would survive the revert. Those lists then show as not matching until they are aligned.
+     */
+    syncLinkedLists?: boolean;
     /** Reports the save's stages to the client that started it (see lib/in-progress). */
     progressKey?: string;
 };
@@ -239,13 +252,38 @@ async function buildOptionUnlinkPlan({
 }
 
 export async function _saveDataKeys(params: SaveDataKeysParams): Promise<SaveDataKeysResponse> {
+    // Options of linked data keys are kept identical to their linked lists (NEOAPP-1606). A dry run changes nothing.
+    const saveAndSync = async () => {
+        if (params.dryRun || params.syncLinkedLists === false) return saveDataKeysNow(params);
+        const { withLinkedOptionListSync, getScreenKeyId } = await import('@/databases/mutations/linked-option-lists');
+        const uniqueKeys = new Set(params.data.map((item) => `${item.uniqueKey || ''}`).filter(Boolean));
+        return withLinkedOptionListSync({
+            draftOrigin: params.draftOrigin,
+            userId: params.userId,
+            client: params.client,
+            // A save may name the key by uuid only, so every linked list is checked when uniqueKeys are missing.
+            // Besides the keys themselves, the questions using them are followed: saving a key's options updates
+            // those questions' items too, and that change must reach the lists they are linked with.
+            pick: async (member) => {
+                const all = !uniqueKeys.size || params.data.some((item) => !item.uniqueKey);
+                if (member.kind === 'data_key') return all || uniqueKeys.has(member.dataKeyId);
+                if (member.kind === 'field_items') return all || uniqueKeys.has(member.fieldKeyId);
+                if (member.kind === 'screen_items') {
+                    if (all) return true;
+                    const keyId = await getScreenKeyId(member.screenId, params.client);
+                    return !!keyId && uniqueKeys.has(keyId);
+                }
+                return false;
+            },
+        }, () => saveDataKeysNow(params));
+    };
     // A standalone save waits its turn behind this editor's other writers (an import, a publish, another
     // save) instead of colliding with them; inside a caller's transaction the caller already holds it.
-    if (params.client || holdsContentWriteLock()) return saveDataKeysNow(params);
+    if (params.client || holdsContentWriteLock()) return saveAndSync();
     try {
         return await withContentWriteLock(
             { label: await describeWriter(params.draftOrigin === 'import' ? 'an import of data keys' : 'a data key save', params.userId) },
-            () => saveDataKeysNow(params),
+            () => saveAndSync(),
         );
     } catch (e: any) {
         if (!(e instanceof ContentWriteBusyError)) throw e;
@@ -261,6 +299,8 @@ async function saveDataKeysNow({
     userId,
     draftOrigin = "editor",
     propagatedDraftOrigin,
+    keepAsImportedScriptIds,
+    followLibraryEntityIds,
     client,
     dryRun,
     progressKey,
@@ -694,6 +734,8 @@ async function saveDataKeysNow({
                     userId,
                     draftOrigin: propagatedDraftOrigin || (draftOrigin === "import" ? "import" : "data_key_sync"),
                     matchUniqueKeysByDataKey: propagationMatchUniqueKeysByDataKey,
+                    keepAsImportedScriptIds,
+                    followLibraryEntityIds,
                     client: executor,
                     onProgress: (stage, done, total) => {
                         progress.step(stage);
@@ -733,7 +775,15 @@ async function saveDataKeysNow({
                 // The refs sync renamed field keys and option values in these
                 // scripts; bring their conditions along ($Old, $Parent = 'Old').
                 // Each rename is only applied where the script itself shows it.
-                const affectedScriptIds = (updateRefsRes.affected?.scripts || []).map((script) => script.scriptId).filter(Boolean);
+                // A script kept as imported is left out, unless the import kept some of this editor's own
+                // entities in it: they were renamed with the library, and their conditions must follow.
+                // (The rename evidence rule leaves the imported parts' text alone where it still means
+                // something.)
+                const keptAsImported = new Set(keepAsImportedScriptIds || []);
+                const followingLibrary = !!followLibraryEntityIds?.length;
+                const affectedScriptIds = (updateRefsRes.affected?.scripts || [])
+                    .map((script) => script.scriptId)
+                    .filter((scriptId) => !!scriptId && (followingLibrary || !keptAsImported.has(scriptId)));
                 if (nameRenames.length && affectedScriptIds.length) {
                     progress.step('conditions');
                     const conditionsRes = await _syncConditionRefsAfterReplacement({

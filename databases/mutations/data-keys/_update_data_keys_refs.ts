@@ -46,6 +46,19 @@ export type UpdateDataKeysRefsParams = {
      */
     onlyScriptIdsByAlias?: Record<string, string[]>;
     forceFullScan?: boolean;
+    /**
+     * Scripts left exactly as they are, except for confidentiality (which follows the library, so a key made
+     * more confidential here protects them too). An import passes the scripts it brings in: they are the
+     * source editor's questions as they are there. The source's library often differs from its own
+     * questions (a shorter label, a question left optional that its key does not mark, an option code
+     * changed on the question only), and the library's values used to be written over them.
+     */
+    keepAsImportedScriptIds?: string[];
+    /**
+     * Screens, diagnoses and problems in those scripts that are this editor's own (kept by the import,
+     * not taken from the source): they follow the library like any other script.
+     */
+    followLibraryEntityIds?: string[];
     /** Progress for a long save: finding and loading the scripts, then "done of total" entities updated. */
     onProgress?: (stage: 'finding' | 'loading' | 'updating', done?: number, total?: number) => void;
     client?: DbOrTransaction;
@@ -86,7 +99,7 @@ type AffectedEntity = {
 
 type AffectedUsage = {
     id: string;
-    kind: 'screen' | 'screen_item' | 'screen_field' | 'screen_field_item' | 'diagnosis' | 'diagnosis_symptom' | 'problem' | 'script_nuid_search_field';
+    kind: 'screen' | 'screen_item' | 'screen_field' | 'screen_field_item' | 'diagnosis' | 'diagnosis_symptom' | 'problem' | 'problem_symptom' | 'script_nuid_search_field';
     title: string;
     location: string;
     scriptId: string;
@@ -98,6 +111,7 @@ type AffectedUsage = {
     fieldIndex?: number;
     fieldItemIndex?: number;
     diagnosisSymptomIndex?: number;
+    problemSymptomIndex?: number;
 };
 
 export type UpdateDataKeysRefsResponse = {
@@ -162,6 +176,32 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 }
 
 /** Rows whose JSON mentions any of the patterns (see buildKeyIdPatterns): one pass over the text per row. */
+/**
+ * A data key's option list as a jsonb array. Most keys written before Aug 2026 hold it as a JSON string of
+ * the array ("[\"id\", ...]"), which jsonb_exists_any never matches: their NUID dropdowns were never
+ * rebuilt when an option key changed, and publishing then refused them as out of date with the library.
+ */
+function optionsArray(options: SQL): SQL {
+    return sql`(case jsonb_typeof(${options})
+        when 'array' then ${options}
+        when 'string' then (case when left(${options} #>> '{}', 1) = '[' then (${options} #>> '{}')::jsonb else '[]'::jsonb end)
+        else '[]'::jsonb end)`;
+}
+
+/** A script's NUID Search fields: older rows hold the list as a JSON string. */
+function nuidFieldsList(value: unknown): ScriptField[] {
+    if (Array.isArray(value)) return value as ScriptField[];
+    if (typeof value === 'string') {
+        try {
+            const parsed = JSON.parse(value);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
+        }
+    }
+    return [];
+}
+
 function buildLikeClauses(column: SQL, patterns: string[]): SQL | undefined {
     if (!patterns.length) return undefined;
     return sql`lower(${column}::text) like any (array[${sql.join(patterns.map(pattern => sql`${pattern}`), sql`, `)}]::text[])`;
@@ -194,11 +234,37 @@ export async function _updateDataKeysRefs({
     excludeScriptIdsByAlias = {},
     onlyScriptIdsByAlias = {},
     forceFullScan = false,
+    keepAsImportedScriptIds = [],
+    followLibraryEntityIds = [],
     onProgress,
     client,
 }: UpdateDataKeysRefsParams): Promise<UpdateDataKeysRefsResponse> {
     try {
         const executor = client || db;
+        const keptAsImported = new Set(keepAsImportedScriptIds.map(id => `${id || ''}`.trim()).filter(Boolean));
+        const followingLibrary = new Set(followLibraryEntityIds.map(id => `${id || ''}`.trim()).filter(Boolean));
+        /** A screen, diagnosis or problem the import took from the source, in a script kept as imported. */
+        const keepsAsImported = (entity?: { scriptId?: string | null; screenId?: string | null; diagnosisId?: string | null; problemId?: string | null } | null) => {
+            if (!entity?.scriptId || !keptAsImported.has(`${entity.scriptId}`.trim())) return false;
+            const entityId = entity.screenId || entity.diagnosisId || entity.problemId;
+            return !(entityId && followingLibrary.has(`${entityId}`.trim()));
+        };
+        /** In what an import kept as imported (keepAsImportedScriptIds), only confidentiality follows the key. */
+        const asImported = <T extends Record<string, any>>(
+            synced: { value: T; changed: boolean },
+            current: T,
+            entity?: Parameters<typeof keepsAsImported>[0],
+        ) => {
+            if (!keepsAsImported(entity)) return synced;
+            const value = { ...current } as Record<string, any>;
+            (['confidential', 'confidentialLabelOnly'] as const).forEach(prop => {
+                const next = (synced.value as Record<string, any>)[prop];
+                if (prop in synced.value && !!next !== !!value[prop]) value[prop] = next;
+            });
+            return { value: value as T, changed: JSON.stringify(value) !== JSON.stringify(current) };
+        };
+        /** A key reference followed only outside what is kept as imported. */
+        const followed = (dataKey: DataKey | undefined, entity?: Parameters<typeof keepsAsImported>[0]) => (keepsAsImported(entity) ? undefined : dataKey);
         const stats: UpdateStats = {
             candidateScripts: 0,
             fetchedScreens: 0,
@@ -335,12 +401,12 @@ export async function _updateDataKeysRefs({
                     .from(dataKeysTable)
                     .where(and(
                         isNull(dataKeysTable.deletedAt),
-                        sql`jsonb_exists_any(${dataKeysTable.options}, array[${idList}]::text[])`,
+                        sql`jsonb_exists_any(${optionsArray(sql`${dataKeysTable.options}`)}, array[${idList}]::text[])`,
                     )),
                 executor
                     .select({ uniqueKey: dataKeysDraftsTable.uniqueKey })
                     .from(dataKeysDraftsTable)
-                    .where(sql`jsonb_exists_any(coalesce(${dataKeysDraftsTable.data}->'options', '[]'::jsonb), array[${idList}]::text[])`),
+                    .where(sql`jsonb_exists_any(${optionsArray(sql`${dataKeysDraftsTable.data}->'options'`)}, array[${idList}]::text[])`),
             ]);
             [...publishedParents, ...draftParents].forEach((row) => {
                 if (row.uniqueKey) nuidParentUniqueKeys.add(`${row.uniqueKey}`);
@@ -415,6 +481,13 @@ export async function _updateDataKeysRefs({
                     .where(and(
                         isNull(diagnoses.deletedAt),
                         buildLikeClauses(sql`${diagnoses.symptoms}`, patternChunk),
+                    )),
+                executor
+                    .select({ scriptId: problems.scriptId })
+                    .from(problems)
+                    .where(and(
+                        isNull(problems.deletedAt),
+                        buildLikeClauses(sql`${problems.symptoms}`, patternChunk),
                     )),
                 executor
                     .select({ scriptId: scriptsTable.scriptId })
@@ -541,14 +614,14 @@ export async function _updateDataKeysRefs({
             ...scriptDraftRows.map(row => ({
                 scriptId: row.scriptDraftId,
                 scriptTitle: row.data?.title || undefined,
-                nuidSearchFields: (row.data?.nuidSearchFields || []) as ScriptField[],
+                nuidSearchFields: nuidFieldsList(row.data?.nuidSearchFields),
             })),
             ...publishedScriptRows
                 .filter(row => !scriptDraftIds.has(row.scriptId))
                 .map(row => ({
                     scriptId: row.scriptId,
                     scriptTitle: row.title || undefined,
-                    nuidSearchFields: (row.nuidSearchFields || []) as ScriptField[],
+                    nuidSearchFields: nuidFieldsList(row.nuidSearchFields),
                 })),
         ].filter(record => record.scriptId && record.nuidSearchFields.length);
 
@@ -647,7 +720,7 @@ export async function _updateDataKeysRefs({
                     trackMatchSource(itemMatchSource);
 
                     if (itemDataKey) {
-                        relinkedItems.add(itemIndex);
+                        if (!keepsAsImported(s)) relinkedItems.add(itemIndex);
                         addUsage({
                             id: item.itemId || `${s.screenId}:item:${itemIndex}`,
                             kind: 'screen_item',
@@ -674,7 +747,7 @@ export async function _updateDataKeysRefs({
                             });
                         }
                     }
-                    const syncedItem = syncScreenReference(item, itemDataKey);
+                    const syncedItem = asImported(syncScreenReference(item, itemDataKey), item, s);
                     if (syncedItem.changed) {
                         updated = true;
                     }
@@ -752,7 +825,7 @@ export async function _updateDataKeysRefs({
                     trackMatchSource(fieldItemMatchSource);
 
                     if (fieldItemDataKey) {
-                        relinkedFieldItems.add(fieldItemIndex);
+                        if (!keepsAsImported(s)) relinkedFieldItems.add(fieldItemIndex);
                         addUsage({
                             id: item.itemId || `${s.screenId}:field:${field.fieldId || fieldIndex}:item:${fieldItemIndex}`,
                             kind: 'screen_field_item',
@@ -792,7 +865,7 @@ export async function _updateDataKeysRefs({
                         id: "keyId",
                         name: "value",
                     });
-                    const fieldItemValue = fieldItemDataKey ? {
+                    const fieldItemValue = (fieldItemDataKey && !keepsAsImported(s)) ? {
                         ...syncedFieldItem.value,
                         label: fieldItemDataKey.label,
                     } : item;
@@ -805,24 +878,24 @@ export async function _updateDataKeysRefs({
                     };
                 }), relinkedFieldItems);
                 if (fieldItems.length !== (field.items || []).length) updated = true;
-                const syncedField = syncFieldReference(field, fieldDataKey);
-                const syncedRefField = syncKeyOnlyReference(syncedField.value, refKeyDataKey, {
+                const syncedField = asImported(syncFieldReference(field, fieldDataKey), field, s);
+                const syncedRefField = syncKeyOnlyReference(syncedField.value, followed(refKeyDataKey, s), {
                     id: "refKeyId",
                     name: "refKey",
                 });
-                const syncedMinDateField = syncKeyOnlyReference(syncedRefField.value, minDateKeyDataKey, {
+                const syncedMinDateField = syncKeyOnlyReference(syncedRefField.value, followed(minDateKeyDataKey, s), {
                     id: "minDateKeyId",
                     name: "minDateKey",
                 });
-                const syncedMaxDateField = syncKeyOnlyReference(syncedMinDateField.value, maxDateKeyDataKey, {
+                const syncedMaxDateField = syncKeyOnlyReference(syncedMinDateField.value, followed(maxDateKeyDataKey, s), {
                     id: "maxDateKeyId",
                     name: "maxDateKey",
                 });
-                const syncedMinTimeField = syncKeyOnlyReference(syncedMaxDateField.value, minTimeKeyDataKey, {
+                const syncedMinTimeField = syncKeyOnlyReference(syncedMaxDateField.value, followed(minTimeKeyDataKey, s), {
                     id: "minTimeKeyId",
                     name: "minTimeKey",
                 });
-                const syncedMaxTimeField = syncKeyOnlyReference(syncedMinTimeField.value, maxTimeKeyDataKey, {
+                const syncedMaxTimeField = syncKeyOnlyReference(syncedMinTimeField.value, followed(maxTimeKeyDataKey, s), {
                     id: "maxTimeKeyId",
                     name: "maxTimeKey",
                 });
@@ -843,11 +916,11 @@ export async function _updateDataKeysRefs({
                 };
             });
 
-            const syncedScreen = syncScreenEntityReference(s, screenDataKey);
+            const syncedScreen = asImported(syncScreenEntityReference(s, screenDataKey), s, s);
             if (syncedScreen.changed) {
                 updated = true;
             }
-            const syncedRefScreen = syncKeyOnlyReference(syncedScreen.value, refIdDataKey, {
+            const syncedRefScreen = syncKeyOnlyReference(syncedScreen.value, followed(refIdDataKey, s), {
                 id: "refIdDataKey",
                 name: "refId",
             });
@@ -894,7 +967,7 @@ export async function _updateDataKeysRefs({
                 trackMatchSource(symptomMatchSource);
 
                 if (symptomDataKey) {
-                    relinkedSymptoms.add(symptomIndex);
+                    if (!keepsAsImported(d)) relinkedSymptoms.add(symptomIndex);
                     addUsage({
                         id: item?.symptomId || `${d.diagnosisId}:symptom:${symptomIndex}`,
                         kind: 'diagnosis_symptom',
@@ -906,7 +979,7 @@ export async function _updateDataKeysRefs({
                         diagnosisSymptomIndex: symptomIndex,
                     });
                 }
-                const syncedSymptom = syncDiagnosisReference(item, symptomDataKey);
+                const syncedSymptom = syncDiagnosisReference(item, followed(symptomDataKey, d));
                 if (syncedSymptom.changed) {
                     updated = true;
                 }
@@ -919,7 +992,7 @@ export async function _updateDataKeysRefs({
             const syncedDiagnosis = syncDiagnosisReference({
                 ...d,
                 key: name,
-            }, diagnosisDataKey);
+            }, followed(diagnosisDataKey, d));
             if (syncedDiagnosis.changed) {
                 updated = true;
             }
@@ -951,20 +1024,56 @@ export async function _updateDataKeysRefs({
                 });
             }
 
+            // Problem symptoms reference keys directly, exactly like diagnosis symptoms (and, in a script kept
+            // as imported, are left as they are).
+            let symptomsUpdated = false;
+            const relinkedSymptoms = new Set<number>();
+            const symptoms = dropRelinkCollisions((d.symptoms || []).map((item, symptomIndex) => {
+                const { dataKey: symptomDataKey, source: symptomMatchSource } = getUpdatedDataKey({
+                    uniqueKey: item.keyId,
+                    scriptId: d.scriptId,
+                });
+                trackMatchSource(symptomMatchSource);
+
+                if (symptomDataKey) {
+                    if (!keepsAsImported(d)) relinkedSymptoms.add(symptomIndex);
+                    addUsage({
+                        id: item?.symptomId || `${d.problemId}:symptom:${symptomIndex}`,
+                        kind: 'problem_symptom',
+                        title: item.name || item.key || `${symptomIndex + 1}`,
+                        location: d.name || d.key || d.problemId,
+                        scriptId: d.scriptId,
+                        scriptTitle: d.scriptTitle || undefined,
+                        problemId: d.problemId,
+                        problemSymptomIndex: symptomIndex,
+                    });
+                }
+                const syncedSymptom = syncDiagnosisReference(item, followed(symptomDataKey, d));
+                if (syncedSymptom.changed) symptomsUpdated = true;
+                return {
+                    ...item,
+                    ...syncedSymptom.value,
+                };
+            }), relinkedSymptoms);
+            if (symptoms.length !== (d.symptoms || []).length) symptomsUpdated = true;
+
+            // Only a problem whose own key changed is re-keyed; a symptom change leaves its key as it is.
+            const problemKey = followed(problemDataKey, d);
             const synced = {
                 ...d,
-                key: name,
-                ...(!problemDataKey ? {} : {
-                    keyId: problemDataKey.uniqueKey,
-                    key: problemDataKey.name,
-                    name: problemDataKey.label,
+                ...(!problemKey ? {} : { key: name }),
+                ...(!problemKey ? {} : {
+                    keyId: problemKey.uniqueKey,
+                    key: problemKey.name,
+                    name: problemKey.label,
                 }),
+                symptoms,
             };
-            const updated = !!problemDataKey && (
+            const updated = symptomsUpdated || (!!problemKey && (
                 `${synced.keyId || ''}` !== `${d.keyId || ''}` ||
                 `${synced.key || ''}` !== `${d.key || ''}` ||
                 `${synced.name || ''}` !== `${d.name || ''}`
-            );
+            ));
 
             return {
                 ...synced,

@@ -12,7 +12,7 @@ import { ErrorCard } from "@/components/error-card";
 import { Title } from "./title";
 import { CHANGELOG_ACTION_BADGE_CLASSES, CHANGELOG_DEFAULT_ACTION_BADGE_CLASS } from "@/lib/changelog-utils";
 import { cn } from "@/lib/utils";
-import type { ScriptImportChange, ScriptImportEntityCounts, ScriptImportPreview } from "@/lib/script-import-preview";
+import { unlinkedReferencesWarning, type ScriptImportChange, type ScriptImportEntityCounts, type ScriptImportPreview } from "@/lib/script-import-preview";
 
 const CHANGE_LABELS: Record<ScriptImportChange['kind'], string> = {
     added_from_source: 'Added',
@@ -21,7 +21,8 @@ const CHANGE_LABELS: Record<ScriptImportChange['kind'], string> = {
     kept_target_removal: 'Stays removed (removed here)',
     conflict_source_wins: 'Changed on both: source version used',
     conflict_kept_target: 'Changed here, removed on source: kept',
-    replaced_without_history: 'Differs here: source version used (first import)',
+    replaced_without_history: 'Differs here: source version used',
+    kept_target_value: 'Changed here since the last import: kept',
 };
 
 // Same palette as the changelogs: added = create, removed = delete, conflicts/differences = restore (amber).
@@ -33,6 +34,7 @@ const KIND_BADGE: Record<ScriptImportChange['kind'], string> = {
     conflict_source_wins: CHANGELOG_ACTION_BADGE_CLASSES.restore,
     conflict_kept_target: CHANGELOG_ACTION_BADGE_CLASSES.restore,
     replaced_without_history: CHANGELOG_ACTION_BADGE_CLASSES.restore,
+    kept_target_value: CHANGELOG_DEFAULT_ACTION_BADGE_CLASS,
 };
 
 type Filter = 'all' | 'added' | 'removed' | 'attention' | 'kept';
@@ -40,7 +42,7 @@ const FILTER_KINDS: Record<Exclude<Filter, 'all'>, ScriptImportChange['kind'][]>
     added: ['added_from_source'],
     removed: ['removed_by_source'],
     attention: ['conflict_source_wins', 'conflict_kept_target', 'replaced_without_history'],
-    kept: ['kept_target_only', 'kept_target_removal'],
+    kept: ['kept_target_only', 'kept_target_removal', 'kept_target_value'],
 };
 
 function Chip({ className, children }: { className?: string; children: React.ReactNode; }) {
@@ -66,8 +68,20 @@ function CountsRow({ label, counts }: { label: string; counts: ScriptImportEntit
 }
 
 /** What an import would do (or did), from the server's dry run. Used by the import and export dialogs. */
-export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportPreview }) {
+export function ScriptImportPreviewSummary({ preview, removedOptionIds = [] }: {
+    preview: ScriptImportPreview;
+    /** Options only this editor has that are ticked for removal (ScriptImportTargetOnlyOption ids). */
+    removedOptionIds?: string[];
+}) {
     const { dataKeys } = preview;
+    // the items this import unlinks, as the options ticked for removal leave them
+    const unlinkedWarning = useMemo(
+        () => unlinkedReferencesWarning(preview.unlinkedReferences || [], removedOptionIds),
+        [preview.unlinkedReferences, removedOptionIds],
+    );
+    const warnings = useMemo(() => (unlinkedWarning ? [unlinkedWarning, ...preview.warnings] : preview.warnings), [unlinkedWarning, preview.warnings]);
+    // the imported script first, then the other scripts the import drafts
+    const publishBlockers = [...(preview.publishBlockers || []), ...(dataKeys.otherScripts?.publishBlockers || [])];
     const [filter, setFilter] = useState<Filter>('all');
     const [search, setSearch] = useState('');
 
@@ -92,7 +106,7 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
     const optionChips = preview.mode === 'merge' ? [
         preview.options.added ? <Chip key="a" className={CHANGELOG_ACTION_BADGE_CLASSES.create}>{preview.options.added} added</Chip> : null,
         preview.options.removedBySource ? <Chip key="r" className={CHANGELOG_ACTION_BADGE_CLASSES.delete}>{preview.options.removedBySource} removed</Chip> : null,
-        preview.options.keptTargetOnly ? <Chip key="k">{preview.options.keptTargetOnly} kept (only here)</Chip> : null,
+        preview.options.keptTargetOnly ? <Chip key="k">{preview.options.keptTargetOnly} {preview.targetOnlyOptions?.length ? 'only here' : 'kept (only here)'}</Chip> : null,
         preview.options.conflicts ? <Chip key="c" className={CHANGELOG_ACTION_BADGE_CLASSES.restore}>{preview.options.conflicts} changed on both</Chip> : null,
     ].filter(Boolean) : [];
 
@@ -164,10 +178,28 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                 <div className="flex gap-x-2 text-xs text-muted-foreground">
                     <Info className="mt-0.5 h-4 w-4 shrink-0" />
                     <span>
-                        First import into this script: nothing that only exists here is removed. Later imports also apply what the source removes.
+                        {!preview.removedEntities.length && !preview.targetOnlyOptions?.length
+                            ? 'First import into this script: nothing that only exists here is removed.'
+                            : `First import into this script: screens, diagnoses and problems that only exist here are ${preview.removedEntities.length ? 'removed (listed above)' : 'kept'}; options that only exist here are ${preview.targetOnlyOptions?.length ? 'removed only if ticked below' : 'kept'}.`}
+                        {' '}Later imports also apply what the source removes.
                         {!!preview.replacedWithoutHistory && (
                             <> {preview.replacedWithoutHistory === 1 ? '1 screen, field or option here differs' : `${preview.replacedWithoutHistory} screens, fields or options here differ`} from the source and will take the source&apos;s wording or settings &mdash; see &ldquo;Needs a look&rdquo; below.</>
                         )}
+                    </span>
+                </div>
+            )}
+
+            {preview.mode === 'merge' && !preview.firstImport && preview.targetHistoryUnknown && !preview.upToDate && (
+                <div className="flex gap-x-2 text-xs text-muted-foreground">
+                    <Info className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                        This script was imported before, but that import&apos;s record does not show what this editor had once it was published,
+                        so a difference can&apos;t be told apart from a change made here: wherever this script differs from the source, the
+                        source&apos;s version is used.
+                        {!!preview.replacedWithoutHistory && (
+                            <> {preview.replacedWithoutHistory === 1 ? '1 screen, field or option here differs' : `${preview.replacedWithoutHistory} screens, fields or options here differ`} &mdash; see &ldquo;Needs a look&rdquo; below.</>
+                        )}
+                        {' '}From this import on, changes made here are recognised and kept.
                     </span>
                 </div>
             )}
@@ -212,20 +244,147 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                 </ErrorCard>
             )}
 
-            {!!dataKeys.otherScripts?.publishBlockers?.length && (
+            {!!preview.conditionImpact && (
+                preview.conditionImpact.added ? (
+                    <ErrorCard color="warning">
+                        <div className="p-2 text-sm">
+                            <div className="mb-1 font-medium">
+                                {preview.conditionImpact.added === 1 ? '1 condition' : `${preview.conditionImpact.added} conditions`} in this script would become invalid
+                                {!!preview.conditionImpact.fixed && ` (and ${preview.conditionImpact.fixed} would be fixed)`}
+                            </div>
+                            <div className="mb-1">
+                                They refer to keys or options that this script won&apos;t have after the import. You can still import; fix them in the script before publishing.
+                            </div>
+                            <details>
+                                <summary className="cursor-pointer">Conditions</summary>
+                                <ul className="mt-1 list-disc pl-5 text-xs opacity-90">
+                                    {preview.conditionImpact.findings.map((f, i) => (
+                                        <li key={`${f.location}-${i}`}>
+                                            <span className="font-medium">{f.location}</span>: {f.message}
+                                        </li>
+                                    ))}
+                                    {preview.conditionImpact.added > preview.conditionImpact.findings.length && (
+                                        <li>&hellip;and {preview.conditionImpact.added - preview.conditionImpact.findings.length} more</li>
+                                    )}
+                                </ul>
+                            </details>
+                        </div>
+                    </ErrorCard>
+                ) : (
+                    <div className="flex items-center gap-x-2 text-sm text-muted-foreground">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                        The import fixes {preview.conditionImpact.fixed === 1 ? '1 invalid condition' : `${preview.conditionImpact.fixed} invalid conditions`} in this script.
+                    </div>
+                )
+            )}
+
+            {!!dataKeys.typeChanges?.length && (() => {
+                const unrelated = dataKeys.typeChanges.filter(c => !c.related);
+                const related = dataKeys.typeChanges.filter(c => c.related);
+                const row = (c: NonNullable<typeof dataKeys.typeChanges>[number]) => (
+                    <div key={c.uniqueKey}>
+                        <span className="font-medium">{c.label}</span>
+                        {c.name && c.name !== c.label && <span className="ml-1 font-mono opacity-80">{c.name}</span>}
+                        {': '}{c.from} <ArrowRight className="inline h-3 w-3" /> {c.to}
+                        {!!c.usedIn?.length && (
+                            <span className="opacity-80">
+                                {' '}(used in {c.usedIn.slice(0, 3).map(sc => sc.title).join(', ')}
+                                {c.usedIn.length > 3 && ` and ${c.usedIn.length - 3} more`})
+                            </span>
+                        )}
+                    </div>
+                );
+                return (
+                    <ErrorCard color={unrelated.length ? undefined : 'warning'}>
+                        <div className="p-2 text-sm">
+                            <div className="mb-1 font-medium">
+                                {dataKeys.typeChanges.length === 1 ? '1 data key changes type' : `${dataKeys.typeChanges.length} data keys change type`}
+                                {!!unrelated.length && ` (${unrelated.length} to an unrelated type)`}
+                            </div>
+                            <div className="mb-1">
+                                The source has these keys under the same id with another type, and the import gives them the source&apos;s type here.
+                                {!!unrelated.length && ' A key that becomes an unrelated type can change how questions in other scripts that use it behave: check those before publishing, or undo the change on the key in the Data Keys library.'}
+                            </div>
+                            {!!unrelated.length && (
+                                <div className="mt-1 flex flex-col gap-y-1 text-xs">{unrelated.map(row)}</div>
+                            )}
+                            {!!related.length && (
+                                <details className="mt-1">
+                                    <summary className="cursor-pointer">
+                                        {related.length === 1 ? '1 change' : `${related.length} changes`} between related types (dropdown and single select, option and diagnosis, number and timer...)
+                                    </summary>
+                                    <div className="mt-1 flex flex-col gap-y-1 text-xs">{related.map(row)}</div>
+                                </details>
+                            )}
+                        </div>
+                    </ErrorCard>
+                );
+            })()}
+
+            {!!dataKeys.renames?.length && (() => {
+                const renames = dataKeys.renames;
+                const total = dataKeys.totalRenames || renames.length;
+                const elsewhere = renames.filter(r => r.usedIn?.length);
+                const here = renames.filter(r => !r.usedIn?.length);
+                const row = (r: NonNullable<typeof dataKeys.renames>[number]) => (
+                    <div key={r.uniqueKey}>
+                        <span className="font-medium">{r.label}</span>
+                        <span className="opacity-80">{r.dataType === 'option' ? ' (option)' : ''}</span>
+                        {': '}<span className="font-mono">{r.from}</span> <ArrowRight className="inline h-3 w-3" /> <span className="font-mono">{r.to}</span>
+                        {!!r.usedIn?.length && (
+                            <span className="opacity-80">
+                                {' '}(used in {r.usedIn.slice(0, 3).map(sc => sc.title).join(', ')}
+                                {r.usedIn.length > 3 && ` and ${r.usedIn.length - 3} more`})
+                            </span>
+                        )}
+                    </div>
+                );
+                return (
+                    <ErrorCard color="warning">
+                        <div className="p-2 text-sm">
+                            <div className="mb-1 font-medium">
+                                {total === 1 ? '1 data key or option is renamed' : `${total} data keys and options are renamed`}
+                                {!!elsewhere.length && ` (${elsewhere.length}${total > renames.length ? '+' : ''} also used by other scripts)`}
+                            </div>
+                            <div className="mb-1">
+                                The name is what devices record: the question&apos;s field, or the value saved when an option is picked.
+                                Data collected after publishing is stored under the new name in every script that uses it; data already collected keeps the old one.
+                                {!!elsewhere.length && ' Check the other scripts listed, and the reports that read these values, before publishing.'}
+                            </div>
+                            {!!elsewhere.length && (
+                                <div className="mt-1 flex max-h-48 flex-col gap-y-1 overflow-y-auto text-xs">{elsewhere.map(row)}</div>
+                            )}
+                            {!!here.length && (
+                                <details className="mt-1">
+                                    <summary className="cursor-pointer">
+                                        {here.length === 1 ? '1 rename' : `${here.length} renames`} only in this script
+                                    </summary>
+                                    <div className="mt-1 flex max-h-48 flex-col gap-y-1 overflow-y-auto text-xs">{here.map(row)}</div>
+                                </details>
+                            )}
+                            {total > renames.length && (
+                                <div className="mt-1 text-xs opacity-80">&hellip;and {total - renames.length} more.</div>
+                            )}
+                        </div>
+                    </ErrorCard>
+                );
+            })()}
+
+            {!!publishBlockers.length && (
                 <ErrorCard>
                     <div className="p-2 text-sm">
                         <div className="mb-1 font-medium">
-                            Publishing will be blocked until {dataKeys.otherScripts.publishBlockers.length === 1 ? 'this script is' : `these ${dataKeys.otherScripts.publishBlockers.length} scripts are`} fixed
+                            Publishing will be blocked until {publishBlockers.length === 1 ? 'this script is' : `these ${publishBlockers.length} scripts are`} fixed
                         </div>
                         <div className="mb-1">
-                            The import drafts {dataKeys.otherScripts.publishBlockers.length === 1 ? 'its' : 'their'} NUID Search fields, and some of them can&apos;t be linked to a library key automatically.
-                            {' '}You can still import; fix them on the NUID Search page before publishing.
+                            The import drafts {publishBlockers.length === 1 ? 'its' : 'their'} NUID Search fields, and some of them would still stop a publish:
+                            {' '}they can&apos;t be linked to a library key automatically, or they are already out of date with the library.
+                            {' '}You can still import; on the NUID Search page, use &ldquo;Update from library&rdquo; or fix the link before publishing.
                         </div>
                         <details>
                             <summary className="cursor-pointer">Fields to fix</summary>
                             <div className="mt-1 flex flex-col gap-y-1 text-xs">
-                                {dataKeys.otherScripts.publishBlockers.map(sc => (
+                                {publishBlockers.map(sc => (
                                     <div key={sc.scriptId}>
                                         <Link href={`/script/${sc.scriptId}?nuidSearchField=0`} target="_blank" className="font-medium underline-offset-2 hover:underline">{sc.title}</Link>
                                         <ul className="list-disc pl-5 opacity-90">
@@ -240,11 +399,11 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                 </ErrorCard>
             )}
 
-            {!!preview.warnings.length && (
+            {!!warnings.length && (
                 <ErrorCard color="warning">
                     <ul className="list-disc space-y-1 py-2 pl-5 text-sm">
-                        {preview.warnings.slice(0, 20).map((w, i) => <li key={`${w}-${i}`}>{w}</li>)}
-                        {preview.warnings.length > 20 && <li>&hellip;and {preview.warnings.length - 20} more</li>}
+                        {warnings.slice(0, 20).map((w, i) => <li key={`${w}-${i}`}>{w}</li>)}
+                        {warnings.length > 20 && <li>&hellip;and {warnings.length - 20} more</li>}
                     </ul>
                 </ErrorCard>
             )}
@@ -262,6 +421,7 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                                             k.added && `${k.added} option${k.added === 1 ? '' : 's'} added`,
                                             k.removed && `${k.removed} option${k.removed === 1 ? '' : 's'} removed`,
                                             k.changed?.length && `${k.changed.join(', ')} changed`,
+                                            k.kept?.length && `${k.kept.join(', ')} kept (changed here)`,
                                         ].filter(Boolean).join(', ')}
                                     </span>
                                 )}
@@ -290,7 +450,7 @@ export function ScriptImportPreviewSummary({ preview }: { preview: ScriptImportP
                             <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search changes" className="h-8 pl-7 text-xs" />
                         </div>
                     </div>
-                    <ScrollArea className={cn(changes.length > 8 ? "h-[240px]" : "max-h-[240px]")}>
+                    <ScrollArea className={cn(changes.length > 8 ? "h-60" : "max-h-60")}>
                         <div className="flex flex-col divide-y">
                             {changes.map((c, i) => (
                                 <div key={`${c.path}-${i}`} className="flex flex-col gap-y-0.5 py-1.5 pr-3 text-xs">

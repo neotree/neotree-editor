@@ -23,6 +23,7 @@ import {
     scriptImportSources as scriptImportSourcesTable,
     sites as sitesTable,
     type ScriptImportSnapshot,
+    type ScriptImportTargetSnapshot,
 } from "@/databases/pg/schema";
 import * as mutations from "@/databases/mutations/scripts";
 import * as queries from "@/databases/queries/scripts";
@@ -55,6 +56,7 @@ import { _getDataKeys } from "@/databases/queries/data-keys";
 import { _getConfigKeys } from "@/databases/queries/config-keys";
 import { _getDrugsLibraryItems } from "@/databases/queries/drugs-library";
 import { parseImportedDataKeys, scrapDataKeys } from "@/lib/data-keys";
+import { relatedDataKeyTypes } from "@/lib/data-key-types";
 import { _getEditorInfo } from "@/databases/queries/editor-info";
 import { getIntegrityPolicyState } from "@/lib/integrity-policy";
 import { createIntegrityImportSnapshot } from "./integrity-imports";
@@ -82,6 +84,7 @@ import {
 } from "@/lib/field-key-collisions";
 import { getConditionKeyRegistry } from "@/lib/server/condition-key-registry";
 import { collectNuidSearchPublishErrors, getActiveNuidSearchFields, indexDataKeysById, resolveNuidLibraryKeys } from "@/lib/nuid-search";
+import { applyLibraryKeyToNuidField, getNuidFieldTypeForDataKey, type NuidLibraryKeyFull } from "@/lib/nuid-search/fields";
 import { BROADCAST_ACTIONS_IN_PROGRESS, broadcastActionInProgress as _broadcastActionInProgress } from "@/lib/in-progress";
 import {
     assertContentEditable,
@@ -100,17 +103,23 @@ import {
     assignMergedPositions,
     contentChanged,
     createMergeReport,
+    dropStaleKeptKeyIds,
     ENTITY_ID_FIELD,
+    TARGET_ONLY_OPTION_ID,
     invertImportSnapshot,
+    itemsNotIn,
     mergeEntity,
+    OPTION_ITEM_SPEC,
     orderMergedEntities,
     planEntityMerge,
+    SCREEN_ITEM_SPEC,
     SCRIPT_SPEC,
     summariseMergeReport,
     type EntityKind,
     type EntityMergePlan,
 } from "@/lib/import-merge";
-import { EMPTY_ENTITY_COUNTS, type ScriptImportChange, type ScriptImportPreview } from "@/lib/script-import-preview";
+import { findOptionUsageInConditions, type OptionUsageQuery } from "@/lib/conditional-expression/option-usage";
+import { EMPTY_ENTITY_COUNTS, importedKeyRenames, sortImportRenames, unlinkedReferencesWarning, type ScriptImportChange, type ScriptImportPreview, type ScriptImportTargetOnlyOption } from "@/lib/script-import-preview";
 import {
     _getScriptImportSource,
     _getScriptsWithDrafts,
@@ -3180,8 +3189,11 @@ async function resolveScriptImportBase(targetScriptId: string, sourceScriptId: s
             }
         }
     }
-    const sameSource = !!row && row.sourceScriptId === sourceScriptId;
-    return { row, sameSource, base: sameSource ? getImportBase(row) : null };
+    // The row names the source of the last import, also one whose drafts were then discarded; its snapshot
+    // still is the one from before. Only a snapshot taken from this source is a base for importing it.
+    const snapshot = getImportBase(row);
+    const sameSource = !!row && (snapshot?.sourceScriptId || row.sourceScriptId) === sourceScriptId;
+    return { row, sameSource, base: sameSource ? snapshot : null };
 }
 
 /**
@@ -3190,24 +3202,62 @@ async function resolveScriptImportBase(targetScriptId: string, sourceScriptId: s
  * from DEV, and now DEV brings a LIVE hotfix back): that record's base, with ids turned around, is then
  * the more recent common ancestor.
  */
+/**
+ * What the merge compares with:
+ *  - base: the source's copy at the last sync;
+ *  - targetBase: this editor's copy at the last sync (null when not known: records made before it was
+ *    kept, see lib/import-merge.ts);
+ *  - keyPropsTrusted: base.dataKeys tells which key names and labels this editor took. Older local records
+ *    stored the source's values even where this editor kept its own, so they can't tell that.
+ */
 async function resolveMergeBase(targetScriptId: string, sourceScriptId: string, fromRemoteSiteId: string, opts?: { persist?: boolean }) {
     const local = await resolveScriptImportBase(targetScriptId, sourceScriptId, opts);
+    // An import still pending: its snapshot's target side is this editor's copy as that import left it (with
+    // its drafts), so edits made here since count as this editor's own. A pending snapshot recorded before
+    // targets were captured with the import has none: compared with the base, the drafts then show what was
+    // kept or changed here, as before targets were recorded.
+    const pending = !!local.base && local.base === local.row?.pendingSnapshot;
+    const fromLocal = () => ({
+        ...local,
+        targetBase: !local.base ? undefined : (local.base.target || (pending ? undefined : null)),
+        // A settled record without a target side was settled without this editor's copy being looked at
+        // (its drafts went outside a publish): what this editor took is not known.
+        keyPropsTrusted: !!local.base && local.base.version === 2 && (pending || !!local.base.target),
+    });
     // our own pending import wins: the drafts here were built on it
-    if (local.sameSource && local.row?.pendingSnapshot) return { ...local, origin: 'local' as const };
+    if (local.sameSource && local.row?.pendingSnapshot) return { ...fromLocal(), origin: 'local' as const };
     const remote = await fetchRemoteImportBase(fromRemoteSiteId, sourceScriptId, targetScriptId);
     const localAt = !local.base ? 0 : new Date(
         (local.row?.syncedAt as any) || local.base.importedAt || 0,
     ).getTime();
     const remoteAt = remote?.syncedAt ? new Date(remote.syncedAt).getTime() : 0;
     if (remote?.baseSnapshot && (!local.base || remoteAt > localAt)) {
+        // The other editor imported OUR script: its snapshot is our copy at that sync (in our ids), and,
+        // when recorded, its own copy once that import was published (in its ids: the source's here).
+        const inverted = invertImportSnapshot(remote.baseSnapshot, sourceScriptId) as ScriptImportSnapshot;
+        const theirs = remote.baseSnapshot.target;
         return {
             row: local.row,
             sameSource: true,
-            base: invertImportSnapshot(remote.baseSnapshot, sourceScriptId) as ScriptImportSnapshot,
+            base: theirs ? {
+                ...inverted,
+                script: theirs.script,
+                screens: theirs.screens,
+                diagnoses: theirs.diagnoses,
+                problems: theirs.problems,
+            } as ScriptImportSnapshot : inverted,
+            targetBase: {
+                capturedAt: remote.baseSnapshot.importedAt,
+                script: remote.baseSnapshot.script,
+                screens: remote.baseSnapshot.screens,
+                diagnoses: remote.baseSnapshot.diagnoses,
+                problems: remote.baseSnapshot.problems,
+            } as ScriptImportTargetSnapshot,
+            keyPropsTrusted: true,
             origin: 'remote' as const,
         };
     }
-    return { ...local, origin: local.base ? 'local' as const : null };
+    return { ...fromLocal(), origin: local.base ? 'local' as const : null };
 }
 
 /** Ids (of the given kind) already used on this editor, in any state, so they cannot be reused. */
@@ -3234,15 +3284,27 @@ async function planMergeImport({
     source,
     targetScriptId,
     base,
+    targetBase,
     keepTargetOnly,
     keepSameIds = false,
+    removeTargetOnlyOptions = [],
+    sourceLibraryKeyIds = new Set<string>(),
+    libraryKeyName,
 }: {
     source: RemoteScriptWithItems;
     targetScriptId: string;
     base: ScriptImportSnapshot | null;
+    /** This editor's copy at the last sync; null = not known, undefined = same as the base (see resolveMergeBase). */
+    targetBase?: ScriptImportTargetSnapshot | null;
+    /** ScriptImportTargetOnlyOption ids to remove (chosen in the preview). */
+    removeTargetOnlyOptions?: string[];
+    /** This editor's uniqueKeys of the keys the source's library has (for ScriptImportTargetOnlyOption.knownOnSource). */
+    sourceLibraryKeyIds?: Set<string>;
     keepTargetOnly: boolean;
     /** New screens, diagnoses and problems get the source's id when it is free here (content sync). */
     keepSameIds?: boolean;
+    /** A library key's name once this import has saved its keys (undefined: not in the library). */
+    libraryKeyName?: (uniqueKey: string) => string | undefined;
 }) {
     const [scriptRes, screensRes, diagnosesRes, problemsRes] = await Promise.all([
         queries._getScript({ scriptId: targetScriptId, returnDraftIfExists: true, }),
@@ -3306,6 +3368,10 @@ async function planMergeImport({
             .filter((c: any) => !!c.screen),
     });
 
+    // undefined without a base (first import) or when this editor's side is taken to equal it (an import
+    // still pending), null when this editor's side of the base is not known
+    const targetBaseList = (list?: Record<string, any>[]) => (!base || targetBase === undefined ? undefined : (targetBase ? (list || []) : null));
+
     const screensPlan = planEntityMerge({
         kind: 'screens',
         source: source.screens.map(remapScreen),
@@ -3315,6 +3381,7 @@ async function planMergeImport({
         keepTargetOnly,
         newId,
         report,
+        targetBase: targetBaseList(targetBase?.screens),
     });
     const diagnosesPlan = planEntityMerge({
         kind: 'diagnoses',
@@ -3325,6 +3392,7 @@ async function planMergeImport({
         keepTargetOnly,
         newId,
         report,
+        targetBase: targetBaseList(targetBase?.diagnoses),
     });
     const problemsPlan = planEntityMerge({
         kind: 'problems',
@@ -3335,6 +3403,7 @@ async function planMergeImport({
         keepTargetOnly,
         newId,
         report,
+        targetBase: targetBaseList(targetBase?.problems),
     });
 
     const targetScriptProps = scriptImportProps(target.script);
@@ -3345,10 +3414,91 @@ async function planMergeImport({
         SCRIPT_SPEC,
         'Script',
         report,
+        undefined,
+        !base || targetBase === undefined ? undefined : (targetBase ? scriptImportProps(targetBase.script || {}) : null),
     );
     const scriptChanges = Array.from(new Set([...Object.keys(mergedScript), ...Object.keys(targetScriptProps)]))
         .filter(key => contentChanged({ [key]: mergedScript[key] }, { [key]: targetScriptProps[key] }));
     const scriptChanged = scriptChanges.length > 0;
+
+    // Options only the questions here have. They stay unless the person importing removes them. Some are
+    // suggested for removal: the ones the source's library knows, or that the source's question has under
+    // another code (the source most likely dropped or replaced them). That guess is only made where the
+    // history can't tell: with a known history, an option the source's question did not have at the last
+    // import was added here, so it is never suggested; one it had (and this editor changed) is.
+    const removeOptionIds = new Set(removeTargetOnlyOptions);
+    const historyKnown = !!base && targetBase !== null;
+    const baseScreenById = new Map((base?.screens || []).map((s: any) => [`${s.screenId}`, s]));
+    const targetOnlyOptions: ScriptImportTargetOnlyOption[] = [];
+    // what the conditions of the merged script are checked against, per target-only option (usedBy below)
+    const targetOnlyUsageQueries: OptionUsageQuery[] = [];
+    const sourceScreenById = new Map(source.screens.map((s: any) => [`${s.screenId}`, remapScreen(s)]));
+    const optionValue = (item: any) => `${item?.value ?? item?.id ?? item?.key ?? ''}`;
+    const collectTargetOnly = <T extends Record<string, any>>(
+        merged: T[],
+        sourceList: any[],
+        /** The source's question at the last import (undefined: not there then, or no base). */
+        baseList: any[] | undefined,
+        spec: typeof SCREEN_ITEM_SPEC,
+        idPrefix: string,
+        path: string,
+        /** The question's key, which conditions compare the option against. */
+        parent: string,
+    ): T[] => {
+        const onlyHere = new Set(itemsNotIn(merged, sourceList, spec));
+        if (!onlyHere.size) return merged;
+        const normalLabel = (item: any) => `${item?.label ?? ''}`.trim().toLowerCase();
+        return merged.filter((item) => {
+            if (!onlyHere.has(item)) return true;
+            const id = `${idPrefix}|${item.itemId || optionValue(item)}`;
+            const removed = removeOptionIds.has(id);
+            const mayBeDroppedThere = !historyKnown || (!!baseList && !itemsNotIn([item], baseList, spec).length);
+            const twin = mayBeDroppedThere && normalLabel(item) ? sourceList.find(s => normalLabel(s) === normalLabel(item)) : undefined;
+            targetOnlyOptions.push({
+                id,
+                path,
+                label: `${item.label ?? ''}`,
+                value: optionValue(item),
+                knownOnSource: mayBeDroppedThere && !!item.keyId && sourceLibraryKeyIds.has(`${item.keyId}`),
+                ...(twin ? { sameLabelOnSource: optionValue(twin) } : {}),
+                removed,
+            });
+            targetOnlyUsageQueries.push({ id, parent, value: optionValue(item), ...(item.key ? { ownKey: `${item.key}` } : {}) });
+            // so a preview can tell which unlinked items go away with the options ticked for removal
+            (item as any)[TARGET_ONLY_OPTION_ID] = id;
+            return !removed;
+        });
+    };
+    screensPlan.save.forEach((entry) => {
+        if (entry.isNew || !entry.targetId) return;
+        const sourceScreen = sourceScreenById.get(entry.sourceId);
+        if (!sourceScreen) return;
+        const baseScreen = baseScreenById.get(`${entry.sourceId}`);
+        const merged = entry.entity;
+        const title = `${merged.title || merged.label || merged.refId || ''}`;
+        if (Array.isArray(merged.items) && merged.items.length) {
+            merged.items = collectTargetOnly(merged.items, sourceScreen.items || [], baseScreen?.items, SCREEN_ITEM_SPEC, `${entry.targetId}|items`, `${title} > ${merged.label || merged.key || 'options'}`, `${merged.key || ''}`);
+        }
+        if (Array.isArray(merged.fields)) {
+            merged.fields = merged.fields.map((field: any) => {
+                if (!Array.isArray(field?.items) || !field.items.length) return field;
+                const sourceField = (sourceScreen.fields || []).find((f: any) => (field.fieldId && f.fieldId === field.fieldId))
+                    || (sourceScreen.fields || []).find((f: any) => field.key && f.key === field.key);
+                if (!sourceField) return field; // the whole question is only here
+                const baseField = (baseScreen?.fields || []).find((f: any) => sourceField.fieldId && f.fieldId === sourceField.fieldId)
+                    || (baseScreen?.fields || []).find((f: any) => sourceField.key && f.key === sourceField.key);
+                return {
+                    ...field,
+                    items: collectTargetOnly(field.items, sourceField.items || [], baseField?.items, OPTION_ITEM_SPEC, `${entry.targetId}|${field.fieldId || field.key}`, `${title} > ${field.label || field.key}`, `${field.key || ''}`),
+                };
+            });
+        }
+    });
+
+    // Links this editor's items kept where the source's have none: unlinked when the key no longer has their name.
+    const unlinkedReferences = libraryKeyName
+        ? dropStaleKeptKeyIds([screensPlan, diagnosesPlan, problemsPlan].flatMap(p => p.save.map(e => e.entity)), libraryKeyName)
+        : [];
 
     const placeEntities = async (kind: EntityKind, plan: EntityMergePlan, targetList: any[]) => {
         const idField = ENTITY_ID_FIELD[kind];
@@ -3362,12 +3512,15 @@ async function planMergeImport({
             await getNextFreePosition(kind),
         );
         const toSave: any[] = [];
+        // this editor's own entities the merge keeps (not the source's): they follow the library
+        const keptIds: string[] = [];
         const counts = { ...EMPTY_ENTITY_COUNTS };
         ordered.forEach((o) => {
             const id = `${o.targetId || o.entity[idField]}`;
             const position = positions[id];
             const current = targetById.get(id);
             if (o.kept) {
+                keptIds.push(id);
                 counts.kept++;
                 if (current && current.position !== position) {
                     counts.moved++;
@@ -3392,7 +3545,7 @@ async function planMergeImport({
             }
         });
         counts.removed = plan.remove.length;
-        return { toSave, remove: plan.remove.map(r => r.targetId), counts };
+        return { toSave, remove: plan.remove.map(r => r.targetId), counts, keptIds };
     };
 
     const [screensPlaced, diagnosesPlaced, problemsPlaced] = [
@@ -3400,6 +3553,36 @@ async function planMergeImport({
         await placeEntities('diagnoses', diagnosesPlan, target.diagnoses),
         await placeEntities('problems', problemsPlan, target.problems),
     ];
+
+    // The script as the import leaves it (before the library's own updates to it).
+    const afterImport = (kind: EntityKind, placed: { toSave: any[]; remove: string[] }, list: any[]) => {
+        const idField = ENTITY_ID_FIELD[kind];
+        const byId = new Map(list.map((e) => [`${e[idField]}`, e]));
+        placed.toSave.forEach((e) => byId.set(`${e[idField]}`, { ...(byId.get(`${e[idField]}`) || {}), ...e }));
+        placed.remove.forEach((id) => byId.delete(`${id}`));
+        return Array.from(byId.values());
+    };
+    const after = {
+        script: (scriptChanged ? { ...target.script, ...mergedScript } : target.script) as Record<string, any>,
+        screens: afterImport('screens', screensPlaced, target.screens),
+        diagnoses: afterImport('diagnoses', diagnosesPlaced, target.diagnoses),
+        problems: afterImport('problems', problemsPlaced, target.problems),
+    };
+
+    // A target-only option that a condition of the script (as the import leaves it) still compares against
+    // would leave that condition invalid if removed: say where, and it is not suggested for removal.
+    if (targetOnlyOptions.length) {
+        const usage = findOptionUsageInConditions({
+            screens: after.screens,
+            diagnoses: after.diagnoses,
+            problems: after.problems,
+            nuidSearchFields: (after.script?.nuidSearchFields || []) as any[],
+        }, targetOnlyUsageQueries);
+        targetOnlyOptions.forEach((option) => {
+            const usedBy = usage.get(option.id);
+            if (usedBy?.length) option.usedBy = usedBy;
+        });
+    }
 
     // The id maps to remember: earlier mappings for source entities that still exist (so a deletion made
     // here stays recognised), overridden by this import's matches.
@@ -3419,7 +3602,7 @@ async function planMergeImport({
     const summary = summariseMergeReport(report);
     const isOption = (path: string) => path.endsWith('> items');
     const changes: ScriptImportChange[] = report.events
-        .filter(e => e.path.includes('>') || e.kind === 'replaced_without_history')
+        .filter(e => e.path.includes('>') || e.kind === 'replaced_without_history' || e.kind === 'kept_target_value')
         .map(e => ({ kind: e.kind, path: e.path, label: e.label, ...(e.props ? { props: e.props } : {}) }));
     const MAX_CHANGES = 300;
 
@@ -3452,6 +3635,8 @@ async function planMergeImport({
             conflicts: summary.conflicts.filter(e => isOption(e.path)).length,
         },
         replacedWithoutHistory: summary.replacedWithoutHistory.length,
+        targetHistoryUnknown: !!base && targetBase === null,
+        ...(targetOnlyOptions.length ? { targetOnlyOptions } : {}),
         removedEntities,
         keptEntities,
         changes: changes.slice(0, MAX_CHANGES),
@@ -3460,12 +3645,14 @@ async function planMergeImport({
 
     return {
         target,
+        after,
         preview,
         script: scriptChanged ? { ...mergedScript, scriptId: targetScriptId, hospitalId: target.script.hospitalId } : null,
         screens: screensPlaced,
         diagnoses: diagnosesPlaced,
         problems: problemsPlaced,
         idMap,
+        unlinkedReferences,
     };
 }
 
@@ -3490,7 +3677,7 @@ async function applyMergeImport({
     sourceFingerprint?: string | null;
     userId?: string | null;
     /** Saves the import's drugs and data keys in the same transaction; throws to roll everything back. */
-    saveLibraries?: (tx: DbOrTransaction) => Promise<void>;
+    saveLibraries?: (tx: DbOrTransaction, importedScriptIds?: string[], followLibraryEntityIds?: string[]) => Promise<void>;
 }) {
     const draftOrigin = 'import' as const;
     const oldScriptId = plan.target.script.oldScriptId ?? null;
@@ -3559,7 +3746,13 @@ async function applyMergeImport({
                 if (res.errors?.length) throw new Error(res.errors.join(', '));
             }
 
-            if (saveLibraries) await saveLibraries(tx);
+            if (saveLibraries) {
+                await saveLibraries(tx, [targetScriptId], [
+                    ...plan.screens.keptIds,
+                    ...plan.diagnoses.keptIds,
+                    ...plan.problems.keptIds,
+                ]);
+            }
 
             const hasDrafts = (await _getScriptsWithDrafts([targetScriptId], tx)).has(targetScriptId);
             await _recordScriptImport({
@@ -3675,6 +3868,9 @@ function toDataKeySavePayload(key: Awaited<ReturnType<typeof parseImportedDataKe
  * problems; drafts count as the current version). For the import preview's confidentiality choices: lowering
  * a key's confidentiality changes it everywhere it is used, not only in the imported script.
  */
+/** Renamed keys listed in an import preview (the count is given in full). */
+const RENAMES_SHOWN = 100;
+
 async function scriptsUsingDataKeys(uniqueKeys: string[]): Promise<Map<string, { scriptId: string; title: string }[]>> {
     const result = new Map<string, { scriptId: string; title: string }[]>();
     const keys = Array.from(new Set(uniqueKeys.filter(Boolean)));
@@ -3848,6 +4044,143 @@ async function planDataKeyPropagation({
     };
 }
 
+type ImportedScriptState = { script: Record<string, any>; screens: any[]; diagnoses: any[]; problems: any[] };
+
+/**
+ * What an import does to the imported script's conditions: the ones it would leave invalid and how many it
+ * fixes, checked as the condition report checks them. The script afterwards is the merge's result with the
+ * save's own follow-ups applied (renamed keys and options in its questions, then conditions following the
+ * renames), against the library as the import leaves it. Never fails the preview: it only informs.
+ */
+async function previewImportConditionImpact({
+    scriptId,
+    before,
+    after,
+    incomingKeys,
+}: {
+    scriptId: string;
+    before: ImportedScriptState;
+    after: ImportedScriptState;
+    incomingKeys: { uniqueKey: string; name?: string | null; previousName?: string | null; isNew?: boolean; [key: string]: any }[];
+}): Promise<ScriptImportPreview['conditionImpact']> {
+    try {
+        const [library, config] = await Promise.all([
+            _getDataKeys({ returnDraftsIfExist: true }),
+            _getConfigKeys({ returnDraftsIfExist: true }),
+        ]);
+        if (library.errors?.length) throw new Error(library.errors.join(', '));
+        if (config.errors?.length) throw new Error(config.errors.join(', '));
+        const configurationKeys = config.data || [];
+        const current = (library.data || []) as any[];
+        const incomingByUniqueKey = new Map(incomingKeys.map(k => [`${k.uniqueKey}`, k]));
+        const libraryAfter = [
+            ...current.map(k => incomingByUniqueKey.has(`${k.uniqueKey}`) ? { ...k, ...incomingByUniqueKey.get(`${k.uniqueKey}`) } : k),
+            ...incomingKeys.filter(k => k.isNew),
+        ];
+
+        // Keys the import renames: the save renames them in the script's questions, then its conditions follow.
+        const renamedByUniqueKey = new Map<string, { from: string; to: string }>();
+        incomingKeys.forEach(k => {
+            const from = `${k.previousName || ''}`.trim();
+            const to = `${k.name || ''}`.trim();
+            if (!k.isNew && from && to && from.toLowerCase() !== to.toLowerCase()) renamedByUniqueKey.set(`${k.uniqueKey}`, { from, to });
+        });
+        const renameRef = <T extends Record<string, any>>(ref: T, props: string[]): T => {
+            const rename = ref?.keyId ? renamedByUniqueKey.get(`${ref.keyId}`) : undefined;
+            if (!rename) return ref;
+            const next: Record<string, any> = { ...ref };
+            props.forEach(prop => { if (`${next[prop] ?? ''}`.trim().toLowerCase() === rename.from.toLowerCase()) next[prop] = rename.to; });
+            return next as T;
+        };
+        let state: ImportedScriptState = after;
+        if (renamedByUniqueKey.size) {
+            state = {
+                script: {
+                    ...after.script,
+                    nuidSearchFields: ((after.script?.nuidSearchFields || []) as any[]).map(f => renameRef(f, ['key'])),
+                },
+                screens: after.screens.map(screen => renameRef({
+                    ...screen,
+                    items: (screen.items || []).map((item: any) => renameRef(item, ['id', 'key', 'value'])),
+                    fields: (screen.fields || []).map((field: any) => renameRef({
+                        ...field,
+                        items: (field.items || []).map((item: any) => renameRef(item, ['value'])),
+                    }, ['key'])),
+                }, ['key'])),
+                diagnoses: after.diagnoses.map(d => renameRef({ ...d, symptoms: (d.symptoms || []).map((sy: any) => renameRef(sy, ['key'])) }, ['key'])),
+                problems: after.problems.map(p => renameRef({ ...p, symptoms: (p.symptoms || []).map((sy: any) => renameRef(sy, ['key'])) }, ['key'])),
+            };
+            const plan = syncScriptConditionReferences({
+                screens: state.screens,
+                diagnoses: state.diagnoses,
+                problems: state.problems,
+                nuidSearchFields: state.script.nuidSearchFields || [],
+                renames: Array.from(renamedByUniqueKey.values()),
+            });
+            const patch = <T extends Record<string, any>>(rows: T[], patches: Record<string, any>[], idField: string) => {
+                const byId = new Map(patches.map(p => [`${p[idField]}`, p]));
+                return rows.map(row => byId.has(`${row[idField]}`) ? { ...row, ...byId.get(`${row[idField]}`) } : row);
+            };
+            state = {
+                script: plan.nuidSearchFields ? { ...state.script, nuidSearchFields: plan.nuidSearchFields } : state.script,
+                screens: patch(state.screens, plan.screens, 'screenId'),
+                diagnoses: patch(state.diagnoses, plan.diagnoses, 'diagnosisId'),
+                problems: patch(state.problems, plan.problems, 'problemId'),
+            };
+        }
+
+        const drugKeys = new Set([...collectDrugKeysFromScreens(before.screens), ...collectDrugKeysFromScreens(state.screens)]);
+        const drugs = drugKeys.size ? await _getDrugsLibraryItems({ keys: Array.from(drugKeys) }) : { data: [] as any[] };
+        const findingsOf = async (entities: ImportedScriptState, dataKeysLibrary: any[]) => {
+            const screenDrugKeys = collectDrugKeysFromScreens(entities.screens);
+            const drugsLibrary = (drugs.data || []).filter((item: any) => screenDrugKeys.has(`${item?.key || ''}`));
+            const nuidSearchFields = getActiveNuidSearchFields(entities.script as any) as any[];
+            const dataKeys = await scrapDataKeys({
+                scripts: [{ nuidSearchFields }] as any,
+                dataKeys: dataKeysLibrary as any,
+                screens: entities.screens as any,
+                diagnoses: entities.diagnoses as any,
+                problems: entities.problems as any,
+                drugsLibrary: drugsLibrary as any,
+            });
+            return collectScriptConditionFindings({
+                ...entities.script,
+                scriptId,
+                screens: entities.screens,
+                diagnoses: entities.diagnoses,
+                problems: entities.problems,
+                drugsLibrary,
+                dataKeys,
+                configurationKeys,
+                nuidSearchFields,
+                nuidDataKeys: resolveNuidLibraryKeys(nuidSearchFields, indexDataKeysById(dataKeysLibrary as any)),
+            } as any);
+        };
+        const [beforeFindings, afterFindings] = [await findingsOf(before, current), await findingsOf(state, libraryAfter)];
+        const id = (f: { location: string; errors: { message?: string }[] }) => `${f.location}\u0000${f.errors[0]?.message || ''}`;
+        // The checker can report one problem several times (same place, same message): count it once.
+        const unique = <T extends { location: string; errors: { message?: string }[] }>(list: T[]) =>
+            Array.from(new Map(list.map(f => [id(f), f])).values());
+        const beforeIds = new Set(beforeFindings.map(id));
+        const afterIds = new Set(afterFindings.map(id));
+        const added = unique(afterFindings).filter(f => !beforeIds.has(id(f)));
+        const fixed = unique(beforeFindings).filter(f => !afterIds.has(id(f))).length;
+        if (!added.length && !fixed) return undefined;
+        return {
+            findings: added.slice(0, 50).map(f => ({
+                location: f.location,
+                message: f.errors[0]?.message || '',
+                href: hrefForConditionEntity(scriptId, f.entity),
+            })),
+            added: added.length,
+            fixed,
+        };
+    } catch (e: any) {
+        logger.error('previewImportConditionImpact ERROR', e.message);
+        return undefined;
+    }
+}
+
 /**
  * The NUID Search publish errors the scripts an import rewrites would have afterwards, checked as the
  * publish checks them: only scripts with NUID Search on, against the library as the import leaves it.
@@ -3857,7 +4190,11 @@ async function previewNuidPublishBlockers({
     scriptRecords,
     incomingKeys,
 }: {
-    scriptRecords: { scriptId: string; scriptTitle?: string; nuidSearchFields: ScriptField[] }[];
+    /**
+     * nuidSearchEnabled: as the import leaves the script (otherwise as this editor has it). followsIncomingKeys:
+     * the fields are as the merge leaves them, before saving the keys updates them (as _updateDataKeysRefs does).
+     */
+    scriptRecords: { scriptId: string; scriptTitle?: string; nuidSearchFields: ScriptField[]; nuidSearchEnabled?: boolean; followsIncomingKeys?: boolean }[];
     incomingKeys: { uniqueKey?: string | null; uuid?: string | null }[];
 }): Promise<NonNullable<NonNullable<ScriptImportPreview['dataKeys']['otherScripts']>['publishBlockers']>> {
     try {
@@ -3879,13 +4216,24 @@ async function previewNuidPublishBlockers({
         });
         const index = indexDataKeysById([...(library.data || []), ...incomingKeys] as any);
         const getLibraryKey = (id: string) => index.get(id) as any;
+        // Saving the keys updates the fields on them, or on a key whose options they are (as _updateDataKeysRefs).
+        const incomingIds = new Set(incomingKeys.flatMap(k => [k.uniqueKey, k.uuid]).map(id => `${id || ''}`.trim()).filter(Boolean));
+        const followedIds = new Set(incomingIds);
+        index.forEach((key: any) => {
+            const options: any[] = Array.isArray(key?.options) ? key.options : [];
+            if (key?.uniqueKey && options.some(o => incomingIds.has(`${typeof o === 'string' ? o : o?.uniqueKey || ''}`))) followedIds.add(`${key.uniqueKey}`);
+        });
+        const followIncoming = (field: ScriptField): ScriptField => {
+            const key = field?.keyId && followedIds.has(`${field.keyId}`) ? getLibraryKey(`${field.keyId}`) as NuidLibraryKeyFull | undefined : undefined;
+            return key && getNuidFieldTypeForDataKey(key) ? applyLibraryKeyToNuidField(field, key, getLibraryKey) : field;
+        };
 
         return scriptRecords.flatMap(record => {
             const script = enabled.get(record.scriptId);
-            if (!script?.enabled) return [];
-            const title = `${script.title || record.scriptTitle || record.scriptId}`;
+            if (!(record.nuidSearchEnabled ?? script?.enabled)) return [];
+            const title = `${script?.title || record.scriptTitle || record.scriptId}`;
             const errors = collectNuidSearchPublishErrors(
-                [{ title, nuidSearchEnabled: true, nuidSearchFields: record.nuidSearchFields }],
+                [{ title, nuidSearchEnabled: true, nuidSearchFields: record.followsIncomingKeys ? record.nuidSearchFields.map(followIncoming) : record.nuidSearchFields }],
                 { getLibraryKey },
             ).map(line => line.startsWith(`${title}: `) ? line.slice(title.length + 2) : line);
             return errors.length ? [{ scriptId: record.scriptId, title, errors }] : [];
@@ -4045,6 +4393,8 @@ async function copyScriptsInternal(params?: {
      * confidentiality otherwise; the preview lists the keys concerned (dataKeys.confidentiality).
      */
     lowerConfidentiality?: string[];
+    /** Options only the questions here have, to remove (ScriptImportTargetOnlyOption ids from the preview). */
+    removeTargetOnlyOptions?: string[];
 }): Promise<Awaited<ReturnType<typeof saveScriptsWithItems>> & {
     warnings?: string[];
     preview?: ScriptImportPreview[];
@@ -4077,6 +4427,7 @@ async function copyScriptsInternal(params?: {
         confirmSourceMismatch,
         keepTargetOnly = true,
         lowerConfidentiality = [],
+        removeTargetOnlyOptions = [],
     } = { ...params };
 
     const broadcastActionInProgress = (action: string, loading: boolean) => {
@@ -4148,6 +4499,8 @@ async function copyScriptsInternal(params?: {
         const confidentialityChoices = new Map<string, NonNullable<ScriptImportPreview['dataKeys']['confidentiality']>[0]>();
         let dffItemsToSave: Awaited<ReturnType<typeof getScriptsWithItems>>['data'][0]['drugsLibrary'] = [];
         const dataKeySnapshots: Record<string, ScriptImportSnapshot['dataKeys']> = {};
+        // This editor's uniqueKeys of every key the source's library has.
+        const sourceLibraryKeyIds = new Set<string>();
 
         let siteUrl: undefined | string = undefined;
         let mergeBase: Awaited<ReturnType<typeof resolveMergeBase>> | null = null;
@@ -4284,6 +4637,7 @@ async function copyScriptsInternal(params?: {
                         importedNuidSearchFields: (s.nuidSearchFields || []) as any[],
                         mode,
                         baseDataKeys: mergeBase?.base?.dataKeys || null,
+                        basePropsTrusted: !!mergeBase?.keyPropsTrusted,
                         takenUniqueKeys,
                         lowerConfidentiality: Array.isArray(lowerConfidentiality) ? lowerConfidentiality.map(k => `${k}`) : [],
                     };
@@ -4307,6 +4661,7 @@ async function copyScriptsInternal(params?: {
                     }
 
                     const { dataKeys, screens, diagnoses, problems, drugsLibrary, nuidSearchFields } = parsed;
+                    dataKeys.forEach(k => { if (k.uniqueKey) sourceLibraryKeyIds.add(k.uniqueKey); });
                     parsed.warnings.forEach(w => warnings.push(w));
 
                     scripts.data[index].screens = screens as unknown as typeof s.screens;
@@ -4362,18 +4717,54 @@ async function copyScriptsInternal(params?: {
                     added: k.isNew ? 0 : k.addedOptions.length,
                     removed: k.removedOptions.length,
                     changed: k.changedProps,
+                    ...(k.keptProps?.length ? { kept: k.keptProps } : {}),
                 })),
                 ...(confidentialityChoices.size ? { confidentiality: Array.from(confidentialityChoices.values()) } : {}),
             };
+            const typeChanges = dataKeysToSave
+                .filter(k => !k.isNew && k.changedProps.includes('dataType') && k.previousDataType)
+                .map(k => ({
+                    uniqueKey: k.uniqueKey,
+                    label: `${k.label || k.name || ''}`,
+                    name: `${k.name || ''}`,
+                    from: `${k.previousDataType}`,
+                    to: `${k.dataType || ''}`,
+                    related: relatedDataKeyTypes(k.previousDataType, k.dataType),
+                }))
+                // unrelated first: those are the ones to look at
+                .sort((a, b) => Number(a.related) - Number(b.related) || a.label.localeCompare(b.label));
+            if (typeChanges.length) dataKeysPreview.typeChanges = typeChanges;
+            // The name is the value devices store: a renamed key or option changes what every script using it records.
+            let renames = importedKeyRenames(dataKeysToSave);
+            if (renames.length) {
+                if (dryRun) {
+                    const usedIn = await scriptsUsingDataKeys(renames.map(r => r.uniqueKey));
+                    renames.forEach(r => {
+                        r.usedIn = (usedIn.get(r.uniqueKey) || []).filter(sc => !overWriteScriptWithId || sc.scriptId !== overWriteScriptWithId);
+                    });
+                }
+                renames = sortImportRenames(renames);
+                dataKeysPreview.renames = renames.slice(0, RENAMES_SHOWN);
+                dataKeysPreview.totalRenames = renames.length;
+            }
             if (dryRun && dataKeysPreview.confidentiality?.length) {
                 const usedIn = await scriptsUsingDataKeys(dataKeysPreview.confidentiality.map(c => c.uniqueKey));
                 dataKeysPreview.confidentiality.forEach(c => { c.usedIn = usedIn.get(c.uniqueKey) || []; });
+            }
+            const unrelatedTypeChanges = (dataKeysPreview.typeChanges || []).filter(c => !c.related);
+            if (dryRun && unrelatedTypeChanges.length) {
+                const usedIn = await scriptsUsingDataKeys(unrelatedTypeChanges.map(c => c.uniqueKey));
+                unrelatedTypeChanges.forEach(c => { c.usedIn = usedIn.get(c.uniqueKey) || []; });
             }
 
             // Drugs and data keys are saved in the same transaction as the scripts: if any part fails,
             // nothing is saved (screens referencing options their data key doesn't have, or the reverse).
             const libraryInfo = { dffItems: 0, dataKeys: 0, };
-            const saveLibraries = async (tx: DbOrTransaction) => {
+            // importedScriptIds: the scripts this import writes. Saving a key updates every script that uses
+            // it; these stay as the source has them (names, labels, optional), only confidentiality follows.
+            // followLibraryEntityIds: this editor's own screens, diagnoses and problems a merge kept in them,
+            // which follow the library like any other script.
+            const saveLibraries = async (tx: DbOrTransaction, importedScriptIds: string[] = [], followLibraryEntityIds: string[] = []) => {
                 if (dffItemsToSave.length) {
                     step = 'saving the drugs library';
                     await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_dff, true);
@@ -4397,6 +4788,8 @@ async function copyScriptsInternal(params?: {
                         userId,
                         draftOrigin: fromRemoteSiteId ? 'import' : 'editor',
                         propagatedDraftOrigin: fromRemoteSiteId ? 'import' : 'data_key_sync',
+                        keepAsImportedScriptIds: fromRemoteSiteId ? importedScriptIds : [],
+                        followLibraryEntityIds: fromRemoteSiteId ? followLibraryEntityIds : [],
                         client: tx,
                     });
                     await broadcastActionInProgress(BROADCAST_ACTIONS_IN_PROGRESS.saving_data_keys, false);
@@ -4414,6 +4807,9 @@ async function copyScriptsInternal(params?: {
 
             if (isMergeImport && scripts.data.length) {
                 const source = scripts.data[0] as unknown as RemoteScriptWithItems;
+                // Key names as the library has them once this import has saved its keys.
+                const localKeyNames = new Map(localDataKeys.map(k => [`${k.uniqueKey}`, `${k.name ?? ''}`]));
+                const savedKeyNames = new Map(dataKeysToSave.map(k => [`${k.uniqueKey}`, `${k.name ?? ''}`]));
                 const targetScriptId = overWriteScriptWithId!;
 
                 throwIfImportCancelled();
@@ -4421,9 +4817,16 @@ async function copyScriptsInternal(params?: {
                     source,
                     targetScriptId,
                     base: mergeBase?.base || null,
+                    targetBase: mergeBase?.targetBase,
                     keepTargetOnly,
+                    removeTargetOnlyOptions: Array.isArray(removeTargetOnlyOptions) ? removeTargetOnlyOptions.map(String) : [],
+                    sourceLibraryKeyIds,
                     keepSameIds: syncSettings.role !== 'off' && syncSettings.keepSameIds,
+                    libraryKeyName: (uniqueKey) => savedKeyNames.get(uniqueKey) ?? localKeyNames.get(uniqueKey),
                 });
+                // A preview lists them (the screen leaves out the options ticked for removal); an import says what it did.
+                const unlinkedWarning = dryRun ? null : unlinkedReferencesWarning(plan.unlinkedReferences);
+                if (unlinkedWarning) warnings.push(unlinkedWarning);
 
                 // Guard against importing the wrong script: the source must be the one this script was
                 // imported from before, or (first import) carry the same title.
@@ -4449,9 +4852,31 @@ async function copyScriptsInternal(params?: {
                     dataKeys: dataKeysPreview,
                     warnings: Array.from(new Set(warnings)),
                     requiresConfirmation: sourceMismatch && !confirmSourceMismatch ? { sourceMismatch } : null,
+                    ...(dryRun && plan.unlinkedReferences.length ? { unlinkedReferences: plan.unlinkedReferences } : {}),
                 };
 
-                if (dryRun) return { success: true, info, preview: [preview], warnings: preview.warnings, };
+                if (dryRun) {
+                    // The imported script's own NUID Search fields, as the merge leaves them: a publish checks them too.
+                    const ownBlockers = await previewNuidPublishBlockers({
+                        scriptRecords: [{
+                            scriptId: targetScriptId,
+                            scriptTitle: plan.after.script.title,
+                            nuidSearchFields: (Array.isArray(plan.after.script.nuidSearchFields) ? plan.after.script.nuidSearchFields : []) as ScriptField[],
+                            nuidSearchEnabled: !!plan.after.script.nuidSearchEnabled,
+                            followsIncomingKeys: true,
+                        }],
+                        incomingKeys: dataKeysToSave as any[],
+                    });
+                    if (ownBlockers.length) preview.publishBlockers = ownBlockers;
+                    const conditionImpact = await previewImportConditionImpact({
+                        scriptId: targetScriptId,
+                        before: plan.target,
+                        after: plan.after,
+                        incomingKeys: dataKeysToSave as any[],
+                    });
+                    if (conditionImpact) preview.conditionImpact = conditionImpact;
+                    return { success: true, info, preview: [preview], warnings: preview.warnings, };
+                }
 
                 if (sourceMismatch && !confirmSourceMismatch) {
                     return { success: false, errors: [sourceMismatch], info, preview: [preview], };
@@ -4471,6 +4896,7 @@ async function copyScriptsInternal(params?: {
                         problems: source.problems as any[],
                         dataKeys: dataKeySnapshots[source.scriptId] || {},
                         idMap: plan.idMap,
+                        version: 2,
                     };
                     const saved = await applyMergeImport({
                         plan,
@@ -4550,7 +4976,10 @@ async function copyScriptsInternal(params?: {
                             });
                             if (!res.success || res.errors?.length) throw new ImportRolledBack(res);
 
-                            // Remember where each new copy came from, so a later import into it can merge.
+                            await saveLibraries(tx, res.savedScriptIds || []);
+
+                            // Remember where each new copy came from, so a later import into it can merge (after the libraries:
+                            // saving them can still touch the copies, and the record keeps the copies as the import left them).
                             if (fromRemoteSiteId) {
                                 for (const [newScriptId, maps] of Object.entries(res.importIdMaps || {})) {
                                     const source = scripts.data.find(s => s.scriptId === maps.sourceScriptId);
@@ -4571,13 +5000,12 @@ async function copyScriptsInternal(params?: {
                                             problems: source.problems as any[],
                                             dataKeys: dataKeySnapshots[source.scriptId] || {},
                                             idMap: { screens: maps.screens, diagnoses: maps.diagnoses, problems: maps.problems },
+                                            version: 2,
                                         },
                                         client: tx,
                                     });
                                 }
                             }
-
-                            await saveLibraries(tx);
                             return res;
                         });
                     });
