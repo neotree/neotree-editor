@@ -55,7 +55,7 @@ import {
 } from "@/databases/pg/schema"
 import { and, count, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm"
 import type { DbOrTransaction } from "@/databases/pg/db-client"
-import { parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
+import { countDraftSelection, parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 import { _expandPublishSelection } from "@/databases/mutations/ops/_publish-selection"
 import { describeError } from "@/lib/server/db-errors";
 
@@ -1551,7 +1551,7 @@ export async function publishData({
       const expanded = await _expandPublishSelection({ selection, userId })
       if (expanded.blocked.length) {
         throw new Error([
-          "Nothing was published. The selected changes need these too, and they can't be published with them:",
+          "Nothing was published. The selected changes need these too:",
           ...expanded.blocked.map((line) => `• ${line}`),
         ].join("<br />"))
       }
@@ -1743,6 +1743,12 @@ export async function publishData({
       let dataKeyOperationsQueuedBefore: Map<string, number> | undefined
       if (selection) {
         await assertSelectionInScope(selection, userId, "published", tx)
+        // What the selection needs was worked out before the lock (and checked by the gates above with it): if
+        // another change since means it needs more, or something it can't take, nothing goes out.
+        const recheck = await _expandPublishSelection({ selection, userId, client: tx })
+        if (recheck.blocked.length || countDraftSelection(recheck.selection) !== countDraftSelection(selection)) {
+          throw new Error("Nothing was published. The changes the selection needs were changed by someone else while publishing. Please try again.")
+        }
         await assertSelectedChildrenHaveScripts(selection, tx)
         dataKeyOperationsQueuedBefore = await dataKeysMutations._countDataKeyOperationQueue({ userId, client: tx })
       }

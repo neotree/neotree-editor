@@ -22,7 +22,9 @@ import { addToSelection, collectReferencedKeyIds, type DraftSelection } from '@/
  * - a new data key (or one being renamed) that a selected script, screen, diagnosis or problem uses, and the
  *   new keys a selected new key lists as its options;
  * - for a selected data key: the drafts its save cascaded into the scripts (draftOrigin "data_key_sync",
- *   e.g. a rename), so published scripts don't keep the old name;
+ *   e.g. a rename), so published scripts don't keep the old name. A draft the rename reached that has been
+ *   edited since (no longer "data_key_sync") holds the new name with other edits: it is not added silently,
+ *   the publisher is asked to select it too;
  * - for a selected script deletion: the script's other queued changes, which would otherwise stay queued
  *   against a deleted script.
  *
@@ -41,23 +43,23 @@ export async function _expandPublishSelection({
 }): Promise<{ selection: DraftSelection; added: string[]; blocked: string[] }> {
     const next: DraftSelection = JSON.parse(JSON.stringify(selection));
     const added: string[] = [];
-    const blocked: string[] = [];
+    const blocked = new Set<string>();
 
     const [scriptRows, screenRows, diagnosisRows, problemRows, keyRows, deletionRows] = await Promise.all([
         client.select({
-            id: scriptsDrafts.scriptDraftId, scriptId: scriptsDrafts.scriptId, data: scriptsDrafts.data,
+            id: scriptsDrafts.scriptDraftId, scriptId: scriptsDrafts.scriptId, entityId: scriptsDrafts.scriptId, data: scriptsDrafts.data,
             owner: scriptsDrafts.createdByUserId, origin: scriptsDrafts.draftOrigin,
         }).from(scriptsDrafts),
         client.select({
-            id: screensDrafts.screenDraftId, scriptId: screensDrafts.scriptId, scriptDraftId: screensDrafts.scriptDraftId,
+            id: screensDrafts.screenDraftId, scriptId: screensDrafts.scriptId, scriptDraftId: screensDrafts.scriptDraftId, entityId: screensDrafts.screenId,
             data: screensDrafts.data, owner: screensDrafts.createdByUserId, origin: screensDrafts.draftOrigin,
         }).from(screensDrafts),
         client.select({
-            id: diagnosesDrafts.diagnosisDraftId, scriptId: diagnosesDrafts.scriptId, scriptDraftId: diagnosesDrafts.scriptDraftId,
+            id: diagnosesDrafts.diagnosisDraftId, scriptId: diagnosesDrafts.scriptId, scriptDraftId: diagnosesDrafts.scriptDraftId, entityId: diagnosesDrafts.diagnosisId,
             data: diagnosesDrafts.data, owner: diagnosesDrafts.createdByUserId, origin: diagnosesDrafts.draftOrigin,
         }).from(diagnosesDrafts),
         client.select({
-            id: problemsDrafts.problemDraftId, scriptId: problemsDrafts.scriptId, scriptDraftId: problemsDrafts.scriptDraftId,
+            id: problemsDrafts.problemDraftId, scriptId: problemsDrafts.scriptId, scriptDraftId: problemsDrafts.scriptDraftId, entityId: problemsDrafts.problemId,
             data: problemsDrafts.data, owner: problemsDrafts.createdByUserId, origin: problemsDrafts.draftOrigin,
         }).from(problemsDrafts),
         client.select({
@@ -85,7 +87,7 @@ export async function _expandPublishSelection({
     const need = <T extends string | number>(list: T[], id: T, owner: string | null, title: string, reason: string) => {
         if (list.includes(id)) return false;
         if (!mayPublish(owner)) {
-            blocked.push(`${title} (${reason}), which someone else is still working on`);
+            blocked.add(`${title} (${reason}), which someone else is still working on`);
             return false;
         }
         list.push(id);
@@ -149,6 +151,21 @@ export async function _expandPublishSelection({
                     changed = need(child.ids() as string[], row.id, row.owner, `${child.kind} "${titleOf(row.data, `Untitled ${child.kind}`)}"`, `updated by the change to data key "${key.name}"`) || changed;
                 }
             }
+            // A rename that reached a draft edited since: published without it, the live copy keeps the old name.
+            // That draft has other edits, so it is not added behind the publisher's back; they select it too.
+            // (Drafts of something never published are skipped: nothing live has the old name.)
+            if (key.dataKeyId && keyNeedsPublishing(key)) {
+                for (const child of [
+                    { rows: scriptRows, ids: () => next.scriptDraftIds, kind: 'script' },
+                    ...children,
+                ]) {
+                    for (const row of child.rows) {
+                        if (row.origin === 'data_key_sync' || !row.entityId || child.ids().includes(row.id) || !mayPublish(row.owner)) continue;
+                        if (!collectReferencedKeyIds(row.data).has(key.uniqueKey)) continue;
+                        blocked.add(`${child.kind} "${titleOf(row.data, `Untitled ${child.kind}`)}" (uses data key "${key.name}", which is renamed, and has been edited since): select it as well`);
+                    }
+                }
+            }
         }
 
         // A script deletion takes the script's other queued changes with it; left queued they would point at a
@@ -175,5 +192,5 @@ export async function _expandPublishSelection({
         }
     }
 
-    return { selection: next, added, blocked };
+    return { selection: next, added, blocked: Array.from(blocked) };
 }

@@ -237,4 +237,14 @@ assert.match(importsSource2, /if \(queuedBefore && tookImportRows\)/, "taking on
 assert.match(importsSource2, /outcome === 'published' && tookImportRows &&/, "nor does it publish the import")
 assert.match(importsSource2, /rows: _rows, \.\.\.snapshot/, "the rows are not kept in the published base")
 
+// 2. A rename that reached a draft edited since blocks instead of going out without it.
+const expandSource2 = readFileSync(resolve(process.cwd(), "databases/mutations/ops/_publish-selection.ts"), "utf8")
+assert.match(expandSource2, /which is renamed, and has been edited since\): select it as well/)
+assert.match(expandSource2, /row\.origin === 'data_key_sync' \|\| !row\.entityId/, "only edited drafts of something already published")
+
+// 3. What the selection needs is worked out again under the lock.
+const publishTx2 = publishBody.slice(publishBody.indexOf("runContentTransaction("))
+assert.match(publishTx2, /_expandPublishSelection\(\{ selection, userId, client: tx \}\)/, "the expansion is re-checked inside the transaction")
+assert.match(publishTx2, /countDraftSelection\(recheck\.selection\) !== countDraftSelection\(selection\)/)
+
 console.log("draft-selection: ok")
