@@ -213,3 +213,21 @@ export function getBlockedChildDeletions({
         })
         .filter((item): item is BlockedChildDeletion => !!item);
 }
+
+/**
+ * A standalone option: an option-type key that no parent key links in its
+ * `options`. Unlike a child option (changed through its parent), it is only
+ * referenced directly by scripts — symptoms, screen and field items — so it is
+ * replaced or deleted across every script from the library itself.
+ */
+export function isStandaloneOptionKey(
+    dataKey: DataKeyLike | null | undefined,
+    parentIndex: Map<string, DataKeyParentRef[]>,
+) {
+    if (!dataKey) return false;
+    if (normalizeDataKeyType(dataKey.dataType) !== 'option') return false;
+    if ((dataKey.options || []).some((option) => !!normalizeKey(option))) return false;
+    // Options are listed by uniqueKey; a uuid entry is checked too so it can never pass as standalone.
+    const ids = [normalizeKey(dataKey.uniqueKey), normalizeKey(dataKey.uuid)].filter(Boolean);
+    return !ids.some((id) => (parentIndex.get(id) || []).length);
+}

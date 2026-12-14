@@ -59,6 +59,8 @@ export type DataKeyMergeDetail = DataKeyMergeListItem & {
     request: any;
     report: any;
     revertible: boolean;
+    /** Part of it already went out in a selective publish; the rest is still queued. */
+    partlyPublished: boolean;
 };
 
 /**
@@ -97,7 +99,9 @@ export async function _getDataKeyMerge(mergeId: string): Promise<{ data: DataKey
 
         const { snapshot, ...rest } = row;
         const revertible = rest.status === 'applied' && await isMergeRevertible(snapshot as MergeSnapshot);
-        return { data: { ...(rest as Omit<DataKeyMergeDetail, 'revertible'>), revertible } };
+        const partialReleases = (snapshot as { partialReleases?: unknown[] } | null)?.partialReleases;
+        const partlyPublished = rest.status === 'applied' && Array.isArray(partialReleases) && partialReleases.length > 0;
+        return { data: { ...(rest as Omit<DataKeyMergeDetail, 'revertible' | 'partlyPublished'>), revertible, partlyPublished } };
     } catch (e: any) {
         logger.error('_getDataKeyMerge ERROR', e.message);
         return { data: null, errors: [e.message] };

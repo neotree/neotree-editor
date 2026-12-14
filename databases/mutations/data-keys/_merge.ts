@@ -322,6 +322,8 @@ export async function _mergeDataKeys({
                             ...(plan.survivorLabel ? { label: plan.survivorLabel } : {}),
                         }],
                         userId: userId || undefined,
+                        // reverted from its own snapshot: copies in linked lists would outlive a revert
+                        syncLinkedLists: false,
                         client: tx,
                     });
                     if (saveRes.errors?.length) throw new Error(saveRes.errors[0]);
@@ -358,6 +360,7 @@ export async function _mergeDataKeys({
                         userId: userId || undefined,
                         // The swap above already updated their screens.
                         updateRefs: false,
+                        syncLinkedLists: false,
                         client: tx,
                     });
                     if (poolsRes.errors?.length) throw new Error(poolsRes.errors[0]);

@@ -1,10 +1,13 @@
 import type { DataKeyIntegrityPublishDetails } from "@/lib/data-key-integrity"
+import type { DataContractWarning } from "@/lib/data-contract"
 
 export type PublishDataResponse = {
   success: boolean
   errors?: string[]
   warnings?: string[]
   blockingDetails?: unknown
+  /** Publishing a selection: what was added to it because the selected changes needed it (by queue entity type). */
+  addedEntities?: { entityType: string; ids: string[] }[]
 }
 
 export function isDataKeyIntegrityPublishDetails(
@@ -95,4 +98,12 @@ export function isNuidSearchPublishDetails(value: unknown): value is { nuidSearc
     && Array.isArray(details.scripts)
     && Array.isArray(details.elsewhere)
     && typeof details.relinkable === "number"
+}
+
+/** Publish stopped because it changes data devices already collect (see lib/data-contract). */
+export function isDataContractPublishDetails(value: unknown): value is { dataContract: DataContractWarning } {
+  const w = (value as { dataContract?: Partial<DataContractWarning> } | null)?.dataContract
+  return (
+    !!w && Array.isArray(w.breaking) && Array.isArray(w.rules) && !!w.scriptTitles && typeof w.scriptTitles === "object"
+  )
 }

@@ -144,4 +144,47 @@ const diagnoses = [
   assert.strictEqual(result.rewritten, 0)
 }
 
+// NUID Search fields: their dropdown options are evidence and their conditions follow.
+{
+  const nuidSearchFields = [
+    { key: "BabyTwin", type: "dropdown", values: "Yes,Yes\nNo,No", condition: "" },
+    { key: "BabyTwinNUID", type: "text", values: "", condition: "$BabyTwin = 'Y'" },
+  ]
+  const result = syncScriptConditionReferences({
+    nuidSearchFields,
+    renames: [{ from: "Y", to: "Yes" }, { from: "Yes", to: "VomAll" }],
+  })
+  assert.strictEqual(result.rewritten, 1)
+  assert.deepStrictEqual(result.nuidSearchFields?.map((field) => field.condition), ["", "$BabyTwin = 'Yes'"])
+  // the original list is not mutated
+  assert.strictEqual(nuidSearchFields[1].condition, "$BabyTwin = 'Y'")
+}
+
+// A NUID dropdown that still offers the old value keeps the condition; no list when nothing changed.
+{
+  const result = syncScriptConditionReferences({
+    nuidSearchFields: [
+      { key: "BabyTwin", type: "dropdown", values: "Y,Yes\nYes,Yes really\nN,No", condition: "" },
+      { key: "BabyTwinNUID", type: "text", condition: "$BabyTwin = 'Y'" },
+    ],
+    renames: [{ from: "Y", to: "Yes" }],
+  })
+  assert.strictEqual(result.rewritten, 0)
+  assert.strictEqual(result.nuidSearchFields, undefined)
+}
+
+// A NUID field key counts as a variable name in use, and its own conditions follow a key rename.
+{
+  const result = syncScriptConditionReferences({
+    screens: [{ screenId: "sc-n", scriptId: "s1", key: "", condition: "$Twin = 'Y'", items: [], fields: [] }],
+    nuidSearchFields: [
+      { key: "BabyTwin", type: "text", condition: "" },
+      { key: "MotherNUID", type: "text", condition: "$Twin = 'Y'" },
+    ],
+    renames: [{ from: "Twin", to: "BabyTwin" }],
+  })
+  assert.strictEqual(result.screens[0]?.condition, "$BabyTwin = 'Y'")
+  assert.strictEqual(result.nuidSearchFields?.[1]?.condition, "$BabyTwin = 'Y'")
+}
+
 console.log("data-key-condition-sync tests passed")

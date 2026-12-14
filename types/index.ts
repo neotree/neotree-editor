@@ -83,6 +83,8 @@ export type ScriptItem = {
     dataType: null | string;
     score: null | number;
     printDisplayColumns?: 1 | 2;
+    min?: string;
+    max?: string;
 };
 
 export type ScriptField = {
@@ -152,6 +154,8 @@ export type ScriptField = {
         enterValueManually?: boolean;
         enterValueManuallyLabel?: string;
         keyId?: string;
+        min?: string;
+        max?: string;
         /**
          * Boolean expression deciding whether this option is offered. Empty
          * means "always". Lets one field carry every option and show the subset

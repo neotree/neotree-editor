@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
+import { selectionWhere, type DraftSelection } from "@/lib/draft-selection"
 
 import { _saveChangeLogs, type SaveChangeLogData } from "@/databases/mutations/changelogs/_save-change-log"
 import logger from "@/lib/logger"
@@ -16,6 +17,8 @@ export async function _publishDrugsLibraryItems(opts?: {
   publisherUserId?: string | null
   dataVersion?: number
   client?: DbOrTransaction
+  /** Only these drafts / queued deletions; omitted = everything in scope. */
+  selection?: DraftSelection
 }): Promise<{ success: boolean; errors?: string[] }> {
   const results: { success: boolean; errors?: string[] } = { success: false }
   const changeLogs: SaveChangeLogData[] = []
@@ -30,6 +33,7 @@ export async function _publishDrugsLibraryItems(opts?: {
       where: and(
         isNotNull(pendingDeletion.drugsLibraryItemId),
         !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+        selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
       ),
       columns: { drugsLibraryItemId: true },
       with: {
@@ -110,6 +114,7 @@ export async function _publishDrugsLibraryItems(opts?: {
         and(
           or(isNotNull(pendingDeletion.drugsLibraryItemId), isNotNull(pendingDeletion.drugsLibraryItemDraftId)),
           !opts?.userId ? undefined : eq(pendingDeletion.createdByUserId, opts.userId),
+          selectionWhere(pendingDeletion.id, opts?.selection?.pendingDeletionIds),
         ),
       )
 
@@ -117,7 +122,7 @@ export async function _publishDrugsLibraryItems(opts?: {
     let inserts: (typeof drugsLibraryDrafts.$inferSelect)[] = []
 
     const res = await executor.query.drugsLibraryDrafts.findMany({
-      where: !opts?.userId ? undefined : eq(drugsLibraryDrafts.createdByUserId, opts?.userId),
+      where: and(!opts?.userId ? undefined : eq(drugsLibraryDrafts.createdByUserId, opts?.userId), selectionWhere(drugsLibraryDrafts.itemDraftId, opts?.selection?.drugsLibraryDraftIds)),
     })
 
     updates = res.filter((s) => s.itemId)
@@ -207,7 +212,7 @@ export async function _publishDrugsLibraryItems(opts?: {
 
     await executor
       .delete(drugsLibraryDrafts)
-      .where(!opts?.userId ? undefined : eq(drugsLibraryDrafts.createdByUserId, opts.userId))
+      .where(and(!opts?.userId ? undefined : eq(drugsLibraryDrafts.createdByUserId, opts.userId), selectionWhere(drugsLibraryDrafts.itemDraftId, opts?.selection?.drugsLibraryDraftIds)))
 
     if (changeLogs.length) {
       const saveResult = await _saveChangeLogs({ data: changeLogs, client: executor })
