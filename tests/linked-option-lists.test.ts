@@ -134,4 +134,13 @@ for (const [file, kind] of [
 const ops = read("app/actions/ops.ts")
 assert.match(ops, /Linked option lists need attention/, "publish warns about linked lists that don't match")
 
+
+// --- review fixes ----------------------------------------------------------------------------------------
+
+// A sync never does what the saving user couldn't do by hand: data keys are super users', and Content Sync locks apply.
+assert.match(engine, /const denied = await ctx\.mayWrite\(member, details\.scriptId\)/, "every list a sync changes is checked first")
+assert.match(engine, /member\.kind === "data_key" && role !== "super_user"/, "only super users' saves change data keys through a sync")
+assert.match(engine, /assertContentEditable\(member\.kind === "data_key"/, "Content Sync locks apply to synced lists")
+assert.match(engine, /mayWrite: await makeWriteGuard\(userId, client \|\| db\) \}/, "both the sync and the align action use the guard")
+
 console.log("linked-option-lists: ok")

@@ -9,7 +9,14 @@ import { and, eq, isNull, or, sql } from "drizzle-orm"
 
 import db from "@/databases/pg/drizzle"
 import type { DbOrTransaction } from "@/databases/pg/db-client"
-import { linkedOptionLists, pendingDeletion, scripts, scriptsDrafts, type LinkedOptionListMember } from "@/databases/pg/schema"
+import {
+  linkedOptionLists,
+  pendingDeletion,
+  scripts,
+  scriptsDrafts,
+  users,
+  type LinkedOptionListMember,
+} from "@/databases/pg/schema"
 import logger from "@/lib/logger"
 import {
   applyOptionDiffToItems,
@@ -181,8 +188,33 @@ type ApplyContext = {
   userId?: string
   client?: DbOrTransaction
   warnings: string[]
+  /** Why the user may not change this list themselves (null when they may): a sync never does more than they could. */
+  mayWrite: (member: LinkedOptionListMember, scriptId?: string | null) => Promise<string | null>
   /** Parent data keys of the questions changed, with options they must gain so the question stays valid. */
   parentAdditions: Map<string, Set<string>>
+}
+
+/**
+ * A sync changes other lists on behalf of the user who saved: it must not do what they couldn't do by hand.
+ * A data key's options are super users' to change, and Content Sync can lock data keys or scripts on this
+ * editor (lib/server/content-sync.ts). Without a user (API key, server jobs) nothing extra is checked.
+ */
+async function makeWriteGuard(userId: string | undefined, client: DbOrTransaction): Promise<ApplyContext["mayWrite"]> {
+  if (!userId) return async () => null
+  const [user] = await client.select({ role: users.role }).from(users).where(eq(users.userId, userId)).limit(1)
+  const role = user?.role ? `${user.role}` : null
+  const { assertContentEditable } = await import("@/lib/server/content-sync")
+  return async (member, scriptId) => {
+    if (member.kind === "data_key" && role !== "super_user") return "only super users can change a data key's options"
+    try {
+      await assertContentEditable(member.kind === "data_key"
+        ? { area: "dataKeys", userRole: role, draftOrigin: "editor" }
+        : { area: "scripts", scriptIds: [scriptId], userRole: role, draftOrigin: "editor" })
+      return null
+    } catch (e: any) {
+      return `${e?.message || "it is locked on this editor"}`
+    }
+  }
 }
 
 const ownedByOther = (details: LinkedListDetails, userId?: string) =>
@@ -200,6 +232,12 @@ async function applyToList(details: LinkedListDetails, diff: OptionListDiff, ctx
 
   if (ownedByOther(details, ctx.userId)) {
     ctx.warnings.push(`Linked list "${details.title}" was not updated: someone else has unpublished changes to it. Update it once they publish or discard them.`)
+    return false
+  }
+
+  const denied = await ctx.mayWrite(member, details.scriptId)
+  if (denied) {
+    ctx.warnings.push(`Linked list "${details.title}" was not updated (${denied}). It stays flagged until someone who may change it makes the lists match.`)
     return false
   }
 
@@ -324,8 +362,8 @@ export async function _syncLinkedOptionLists({
   userId?: string
   client?: DbOrTransaction
 }): Promise<{ warnings: string[]; updated: number }> {
-  const ctx: ApplyContext = { userId, client, warnings: [], parentAdditions: new Map() }
   if (isEmptyDiff(diff)) return { warnings: [], updated: 0 }
+  const ctx: ApplyContext = { userId, client, warnings: [], parentAdditions: new Map(), mayWrite: await makeWriteGuard(userId, client || db) }
   const groups = await _getLinkedOptionListGroups(client || db)
   const sourceKey = linkedMemberKey(source)
   const group = groups.find((g) => g.members.some((m) => linkedMemberKey(m) === sourceKey))
@@ -353,7 +391,7 @@ export async function _alignLinkedOptionListGroup({
   userId?: string
   client?: DbOrTransaction
 }): Promise<{ warnings: string[]; updated: number }> {
-  const ctx: ApplyContext = { userId, client, warnings: [], parentAdditions: new Map() }
+  const ctx: ApplyContext = { userId, client, warnings: [], parentAdditions: new Map(), mayWrite: await makeWriteGuard(userId, client || db) }
   const group = await _getLinkedOptionListGroup(groupId, client || db)
   if (!group) throw new Error("This group of linked lists no longer exists")
   const sourceKey = linkedMemberKey(source)
