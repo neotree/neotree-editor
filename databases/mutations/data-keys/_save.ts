@@ -9,6 +9,7 @@ import socket from '@/lib/socket';
 import { _getDataKeys, _getDataKeysRefs } from '@/databases/queries/data-keys';
 import { normalizeIncomingDataKeyPatch, rebaseDataKeyOptions } from '@/lib/data-key-save';
 import { validateDataKeyOptionsAddition } from '@/lib/data-key-children';
+import { normalizeDataKeyType } from '@/lib/data-key-types';
 import { isNuidManagedDataKey, NUID_MANAGED } from '@/lib/nuid-search';
 import {
     FRACTION_DENOMINATOR_SUFFIX,
@@ -44,16 +45,17 @@ import { describeError } from '@/lib/server/db-errors';
 export type SaveDataKeysData = Partial<typeof dataKeys.$inferSelect> & {
     deletedUniqueKeys?: string[];
     /**
-     * The option list the editor started from. If the current draft changed
-     * meanwhile, apply only this edit's additions/removals to that newer list.
-     */
-    baseOptions?: string[];
-    /**
-     * Unlinked child uniqueKey -> fellow child uniqueKey that replaces it in
-     * screens owned by this data key. Replacements must be present in the saved
-     * `options` array; unmapped unlinked children are removed from owned screens.
+     * Unlinked child uniqueKey -> the key that replaces it in the questions owned by
+     * this data key. Any key of the same type from the library; it must be in the saved
+     * `options` array (the editor puts it where the removed option was). Unmapped
+     * unlinked children are removed from the owned questions.
      */
     optionReplacements?: Record<string, string>;
+    /**
+     * The option list the editor started from. When the key changed since (another user, an import),
+     * only this edit's own additions and removals are applied to the current list instead of replacing it.
+     */
+    baseOptions?: string[];
 };
 
 export type SaveDataKeysParams = {
@@ -64,6 +66,13 @@ export type SaveDataKeysParams = {
     allowConfidentialDowngrade?: boolean;
     draftOrigin?: DataKeyDraftOrigin;
     propagatedDraftOrigin?: Extract<DataKeyDraftOrigin, "data_key_sync" | "import">;
+    /**
+     * Passed to _updateDataKeysRefs: scripts the references update leaves as they are, apart from
+     * confidentiality (an import's own scripts). Their conditions are not rewritten for renames either.
+     */
+    keepAsImportedScriptIds?: string[];
+    /** Passed to _updateDataKeysRefs: this editor's own entities in those scripts, which follow the library. */
+    followLibraryEntityIds?: string[];
     client?: DbOrTransaction;
     /**
      * Run the save, report what it would change in the scripts, then roll back.
@@ -71,6 +80,12 @@ export type SaveDataKeysParams = {
      * they can be previewed and reverted.
      */
     dryRun?: boolean;
+    /**
+     * Whether linked option lists (NEOAPP-1606) follow this save. Default yes for editor saves. A data key
+     * operation (merge) turns it off: it is reverted from a snapshot of its own scope only, and copies made in
+     * other lists would survive the revert. Those lists then show as not matching until they are aligned.
+     */
+    syncLinkedLists?: boolean;
     /** Reports the save's stages to the client that started it (see lib/in-progress). */
     progressKey?: string;
 };
@@ -216,10 +231,10 @@ async function buildOptionUnlinkPlan({
             throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is also being unlinked.`);
         }
         if (!options.has(replacementKey)) {
-            throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is not a fellow child option of this data key.`);
+            throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it is not in this data key's options.`);
         }
-        const removedType = `${removed?.dataType || ''}`.trim().toLowerCase();
-        const replacementType = `${replacement.dataType || ''}`.trim().toLowerCase();
+        const removedType = normalizeDataKeyType(removed?.dataType);
+        const replacementType = normalizeDataKeyType(replacement.dataType);
         if (removed && removedType !== replacementType) {
             throw new Error(`"${replacement.name || replacementKey}" cannot replace "${removedTitle}" because it uses a different data type.`);
         }
@@ -241,13 +256,38 @@ async function buildOptionUnlinkPlan({
 }
 
 export async function _saveDataKeys(params: SaveDataKeysParams): Promise<SaveDataKeysResponse> {
+    // Options of linked data keys are kept identical to their linked lists (NEOAPP-1606). A dry run changes nothing.
+    const saveAndSync = async () => {
+        if (params.dryRun || params.syncLinkedLists === false) return saveDataKeysNow(params);
+        const { withLinkedOptionListSync, getScreenKeyId } = await import('@/databases/mutations/linked-option-lists');
+        const uniqueKeys = new Set(params.data.map((item) => `${item.uniqueKey || ''}`).filter(Boolean));
+        return withLinkedOptionListSync({
+            draftOrigin: params.draftOrigin,
+            userId: params.userId,
+            client: params.client,
+            // A save may name the key by uuid only, so every linked list is checked when uniqueKeys are missing.
+            // Besides the keys themselves, the questions using them are followed: saving a key's options updates
+            // those questions' items too, and that change must reach the lists they are linked with.
+            pick: async (member) => {
+                const all = !uniqueKeys.size || params.data.some((item) => !item.uniqueKey);
+                if (member.kind === 'data_key') return all || uniqueKeys.has(member.dataKeyId);
+                if (member.kind === 'field_items') return all || uniqueKeys.has(member.fieldKeyId);
+                if (member.kind === 'screen_items') {
+                    if (all) return true;
+                    const keyId = await getScreenKeyId(member.screenId, params.client);
+                    return !!keyId && uniqueKeys.has(keyId);
+                }
+                return false;
+            },
+        }, () => saveDataKeysNow(params));
+    };
     // A standalone save waits its turn behind this editor's other writers (an import, a publish, another
     // save) instead of colliding with them; inside a caller's transaction the caller already holds it.
-    if (params.client || holdsContentWriteLock()) return saveDataKeysNow(params);
+    if (params.client || holdsContentWriteLock()) return saveAndSync();
     try {
         return await withContentWriteLock(
             { label: await describeWriter(params.draftOrigin === 'import' ? 'an import of data keys' : 'a data key save', params.userId) },
-            () => saveDataKeysNow(params),
+            () => saveAndSync(),
         );
     } catch (e: any) {
         if (!(e instanceof ContentWriteBusyError)) throw e;
@@ -263,6 +303,8 @@ async function saveDataKeysNow({
     userId,
     draftOrigin = "editor",
     propagatedDraftOrigin,
+    keepAsImportedScriptIds,
+    followLibraryEntityIds,
     client,
     dryRun,
     progressKey,
@@ -437,14 +479,6 @@ async function saveDataKeysNow({
                 throwIfImportCancelled();
                 try {
                     const normalizedItem = normalizeIncomingDataKeyPatch(item);
-                    const rebaseOptions = (current?: string[] | null) => {
-                        if (!Array.isArray(baseOptions) || !Array.isArray(normalizedItem.options)) return;
-                        normalizedItem.options = rebaseDataKeyOptions({
-                            incoming: normalizedItem.options,
-                            base: baseOptions,
-                            current: current || [],
-                        });
-                    };
 
                     index++;
 
@@ -480,9 +514,19 @@ async function saveDataKeysNow({
                             }
                         }
 
+                        // The editor's list was made from `baseOptions`: apply only its own additions and
+                        // removals to what is stored now, so a concurrent change is not overwritten.
+                        if (Array.isArray(baseOptions) && Array.isArray(normalizedItem.options) && (draft || published)) {
+                            normalizedItem.options = rebaseDataKeyOptions({
+                                incoming: normalizedItem.options,
+                                base: baseOptions,
+                                replacements: optionReplacements,
+                                current: ((draft ? draft.data?.options : published?.options) || []) as string[],
+                            });
+                        }
+
                         const existingUniqueKey = draft?.data?.uniqueKey || published?.uniqueKey || normalizedItem.uniqueKey || '';
                         const previousOptions = (draft?.data?.options || published?.options || []) as string[];
-                        rebaseOptions(previousOptions);
                         const nextOptions = normalizedItem.options !== undefined
                             ? (normalizedItem.options || [])
                             : previousOptions;
@@ -692,6 +736,8 @@ async function saveDataKeysNow({
                     userId,
                     draftOrigin: propagatedDraftOrigin || (draftOrigin === "import" ? "import" : "data_key_sync"),
                     matchUniqueKeysByDataKey: propagationMatchUniqueKeysByDataKey,
+                    keepAsImportedScriptIds,
+                    followLibraryEntityIds,
                     client: executor,
                     onProgress: (stage, done, total) => {
                         progress.step(stage);
@@ -732,7 +778,15 @@ async function saveDataKeysNow({
                 // The refs sync renamed field keys and option values in these
                 // scripts; bring their conditions along ($Old, $Parent = 'Old').
                 // Each rename is only applied where the script itself shows it.
-                const affectedScriptIds = (updateRefsRes.affected?.scripts || []).map((script) => script.scriptId).filter(Boolean);
+                // A script kept as imported is left out, unless the import kept some of this editor's own
+                // entities in it: they were renamed with the library, and their conditions must follow.
+                // (The rename evidence rule leaves the imported parts' text alone where it still means
+                // something.)
+                const keptAsImported = new Set(keepAsImportedScriptIds || []);
+                const followingLibrary = !!followLibraryEntityIds?.length;
+                const affectedScriptIds = (updateRefsRes.affected?.scripts || [])
+                    .map((script) => script.scriptId)
+                    .filter((scriptId) => !!scriptId && (followingLibrary || !keptAsImported.has(scriptId)));
                 if (nameRenames.length && affectedScriptIds.length) {
                     progress.step('conditions');
                     const conditionsRes = await _syncConditionRefsAfterReplacement({
@@ -792,7 +846,13 @@ async function saveDataKeysNow({
 
             const parent = byUniqueKey.get(parentKeys[0]);
             const parentTitle = parent?.name || parent?.label || parentKeys[0] || 'data key';
-            const unlinkedCount = uniqueValues(unlinkItems.flatMap((item) => item.deletedUniqueKeys || [])).length;
+            const unlinkedKeys = uniqueValues(unlinkItems.flatMap((item) => item.deletedUniqueKeys || []));
+            const replacedCount = unlinkedKeys.filter((key) => unlinkItems.some((item) => `${item.optionReplacements?.[key] || ''}`.trim())).length;
+            const removedCount = unlinkedKeys.length - replacedCount;
+            const operationTitle = [
+                removedCount ? `Unlink ${removedCount} option${removedCount === 1 ? '' : 's'}` : '',
+                replacedCount ? `${removedCount ? 'replace' : 'Replace'} ${replacedCount} option${replacedCount === 1 ? '' : 's'}` : '',
+            ].filter(Boolean).join(' and ');
 
             const outcome = await runRecordedDataKeyOperation({
                 dryRun,
@@ -814,7 +874,7 @@ async function saveDataKeysNow({
                 },
                 record: () => ({
                     kind: 'unlink',
-                    title: `Unlink ${unlinkedCount} option${unlinkedCount === 1 ? '' : 's'} from “${parentTitle}”`,
+                    title: `${operationTitle} ${replacedCount ? 'in' : 'from'} “${parentTitle}”`,
                     scope: 'library',
                     subjectUniqueKey: parentKeys[0] || '',
                     subjectName: parentTitle,

@@ -1,3 +1,4 @@
+import type { DataContractWarning } from "@/lib/data-contract";
 import { desc, eq, inArray, Query } from 'drizzle-orm';
 import * as uuid from 'uuid';
 
@@ -25,6 +26,8 @@ export type SaveScreensResponse = {
     success: boolean; 
     errors?: string[]; 
     warnings?: string[];
+    /** Changes to data that devices already collect (see lib/data-contract). */
+    dataContract?: DataContractWarning;
     info?: { query?: Query; };
 };
 
@@ -419,5 +422,15 @@ async function _saveScreensNow({ data, broadcastAction, userId, client, draftOri
 
 /** Queued behind this editor's other content writers (lib/server/content-write-lock.ts), unless inside a caller's transaction. */
 export async function _saveScreens(...args: Parameters<typeof _saveScreensNow>): ReturnType<typeof _saveScreensNow> {
-    return queueContentWrite('a screen save', args[0] as any, () => _saveScreensNow(...args));
+    return queueContentWrite('a screen save', args[0] as any, async () => {
+        // Items of linked screens/fields are kept identical to their linked lists (NEOAPP-1606).
+        const { withLinkedOptionListSync } = await import('@/databases/mutations/linked-option-lists');
+        const screenIds = new Set(args[0].data.map((screen) => `${screen.screenId || ''}`).filter(Boolean));
+        return withLinkedOptionListSync({
+            draftOrigin: args[0].draftOrigin,
+            userId: args[0].userId,
+            client: args[0].client,
+            pick: (member) => (member.kind === 'screen_items' || member.kind === 'field_items') && screenIds.has(member.screenId),
+        }, () => _saveScreensNow(...args));
+    });
 }

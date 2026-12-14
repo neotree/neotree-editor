@@ -1,11 +1,11 @@
 'use client';
 
 import { useMemo, useState, useTransition } from 'react';
-import { Copy, MoreVertical, EditIcon, EyeIcon, TrashIcon, ExternalLink } from 'lucide-react';
+import { Copy, MoreVertical, EditIcon, EyeIcon, TrashIcon, ExternalLink, Replace } from 'lucide-react';
 import Link from 'next/link';
 
 import { useDataKeysCtx } from '@/contexts/data-keys';
-import { buildDataKeyParentIndex } from '@/lib/data-key-children';
+import { buildDataKeyParentIndex, isStandaloneOptionKey } from '@/lib/data-key-children';
 import { DataKeyParentsIndicator } from './parents-indicator';
 import {
     DropdownMenu,
@@ -22,6 +22,7 @@ import { LockStatus, type LockStatusProps } from "@/components/lock-status";
 import { useIsLocked } from "@/hooks/use-is-locked";
 import { fetchDataKeyDeleteImpact, previewDataKeyDelete, type DeleteImpactItem } from './delete-confirmation';
 import { DataKeyDeleteReplacementDialog } from './delete-replacement-dialog';
+import { StandaloneOptionReplaceDialog } from './standalone-option-replace-dialog';
 
 export function DataKeysTableRowActions({
     rowIndex,
@@ -36,6 +37,9 @@ export function DataKeysTableRowActions({
     const [impactLoading, setImpactLoading] = useState(false);
     const [replacementImpact, setReplacementImpact] = useState<DeleteImpactItem[]>([]);
     const [showReplacementDialog, setShowReplacementDialog] = useState(false);
+    const [showReplaceDialog, setShowReplaceDialog] = useState(false);
+    const [replaceImpact, setReplaceImpact] = useState<DeleteImpactItem | null>(null);
+    const [replaceImpactLoading, setReplaceImpactLoading] = useState(false);
 
     const { dataKeys, allDataKeys, deleteDataKeys, deleting } = useDataKeysCtx();
     const { alert } = useAlertModal();
@@ -48,6 +52,7 @@ export function DataKeysTableRowActions({
     const parentIndex = useMemo(() => buildDataKeyParentIndex(allDataKeys), [allDataKeys]);
     const linkedParents = !dataKey?.uniqueKey ? [] : (parentIndex.get(dataKey.uniqueKey) || []);
     const isChildKey = !!linkedParents.length;
+    const isStandaloneOption = isStandaloneOptionKey(dataKey, parentIndex);
 
     const lockStatusParams: LockStatusProps = {
         isDraft: dataKey?.isDraft,
@@ -61,6 +66,34 @@ export function DataKeysTableRowActions({
 
     if (!dataKey) return null;
 
+    // Opens instantly with a skeleton; the usage check fills it in.
+    const openReplaceDialog = async () => {
+        setReplaceImpact(null);
+        setReplaceImpactLoading(true);
+        setShowReplaceDialog(true);
+        try {
+            const impact = await fetchDataKeyDeleteImpact([dataKey.uuid]);
+            setReplaceImpact(impact.find((item) => item.dataKeyId === dataKey.uuid) || {
+                dataKeyId: dataKey.uuid,
+                uniqueKey: dataKey.uniqueKey,
+                name: dataKey.name || '',
+                label: dataKey.label || '',
+                dataType: dataKey.dataType || '',
+                options: dataKey.options || [],
+                scripts: [],
+            });
+        } catch (e: any) {
+            setShowReplaceDialog(false);
+            alert({
+                title: 'Error',
+                message: `Failed to check data key usage: ${e.message}`,
+                variant: 'error',
+            });
+        } finally {
+            setReplaceImpactLoading(false);
+        }
+    };
+
     return (
         <div className="flex gap-x-2">
             {isTransitionPending && <Loader overlay />}
@@ -72,6 +105,9 @@ export function DataKeysTableRowActions({
                 dataKeys={allDataKeys}
                 deleting={deleting}
                 loading={impactLoading}
+                description={isStandaloneOption
+                    ? 'This standalone option is used in the scripts below. Deleting it removes it from every occurrence listed, unless you choose a replacement to take its place.'
+                    : undefined}
                 onConfirm={async ({ replacements, scriptRemovals }) => {
                     const success = await deleteDataKeys([dataKey.uuid], replacements, { scriptRemovals });
                     if (success) setShowReplacementDialog(false);
@@ -101,6 +137,31 @@ export function DataKeysTableRowActions({
                     return success;
                 }}
             />
+
+            {isStandaloneOption && (
+                <StandaloneOptionReplaceDialog
+                    open={showReplaceDialog}
+                    onOpenChange={setShowReplaceDialog}
+                    dataKey={dataKey}
+                    dataKeys={allDataKeys}
+                    impact={replaceImpact}
+                    loading={replaceImpactLoading}
+                    busy={deleting}
+                    // The server replaces in every script using the key when it runs, not only the ones listed here.
+                    onPreview={(replacementId) => previewDataKeyDelete({
+                        dataKeysIds: [dataKey.uuid],
+                        replacements: { [dataKey.uuid]: replacementId },
+                        replaceEverywhere: true,
+                    })}
+                    onConfirm={async (replacementId) => {
+                        const success = await deleteDataKeys([dataKey.uuid], { [dataKey.uuid]: replacementId }, {
+                            replaceEverywhere: true,
+                        });
+                        if (success) setShowReplaceDialog(false);
+                        return !!success;
+                    }}
+                />
+            )}
 
             <DataKeyParentsIndicator parents={linkedParents} />
 
@@ -144,6 +205,12 @@ export function DataKeysTableRowActions({
                             View metadata
                         </Link>
                     </DropdownMenuItem>
+
+                    {isStandaloneOption && !disabled && (
+                        <DropdownMenuItem onClick={() => setTimeout(openReplaceDialog, 0)}>
+                            <Replace className="h-4 w-4 mr-2" /> Replace
+                        </DropdownMenuItem>
+                    )}
 
                     <DropdownMenuItem
                         className={cn('text-destructive', (disabled || isChildKey) && 'hidden')}

@@ -2,14 +2,21 @@
  * Three-way merge used when a script is imported from another editor (e.g. DEV) into an existing
  * script on this editor (e.g. LIVE).
  *
- *   source = the incoming copy (what DEV has published now)
- *   target = this editor's current copy (published state, or the importer's own drafts)
- *   base   = the source copy as it was at the last import into this target (null on the first import)
+ *   source     = the incoming copy (what DEV has published now)
+ *   target     = this editor's current copy (published state, or the importer's own drafts)
+ *   base       = the source copy as it was at the last import into this target (null on the first import)
+ *   targetBase = this editor's copy as it was once that import was published. The two bases differ where
+ *                the import kept this editor's value, or this editor never took the source's (an import's
+ *                drafts undone, a data key kept). Optional:
+ *                  undefined  - assume it equals `base` (older callers and tests);
+ *                  null       - unknown (records made before it was kept): this editor is never assumed
+ *                               to have changed a value, so where it differs the source wins, and is listed.
  *
  * Rules, applied to every list (screens, fields, options, symptoms, drugs) and every property:
  *  - a change made only on the source is applied;
- *  - a change made only on the target is kept;
+ *  - a change made only on the target is kept (and listed);
  *  - when both changed, the source wins and a conflict is reported;
+ *  - when neither changed, the target keeps what it had after the last import;
  *  - something present only on the target is kept, unless the base shows it came from the source and
  *    the source has since removed it (and the target did not change it);
  *  - without a base (first import) nothing that exists only on the target is removed from a list.
@@ -32,6 +39,8 @@ const VOLATILE_KEYS = new Set([
     'scriptTitle',
     'hospitalName',
     'position',
+    // computed by the editor's queries from the row (save-conflict checks), never content
+    'revision',
 ]);
 
 export function stableStringify(value: unknown): string {
@@ -85,8 +94,13 @@ export type MergeEventKind =
     | 'kept_target_removal'
     | 'conflict_source_wins'
     | 'conflict_kept_target'
-    /** First import (no shared history): a value here differs from the source and takes the source's. */
-    | 'replaced_without_history';
+    /**
+     * No usable history (first import, or the record of what this editor had after the last import is
+     * missing): a value here differs from the source and takes the source's.
+     */
+    | 'replaced_without_history'
+    /** Changed here since the last import, not on the source: this editor's value stays. */
+    | 'kept_target_value';
 
 export type MergeEvent = {
     kind: MergeEventKind;
@@ -103,6 +117,68 @@ export type MergeReport = {
 
 export function createMergeReport(): MergeReport {
     return { events: [] };
+}
+
+/**
+ * Set on a merged item that kept this editor's library link (keyId) because the source's item has none, or
+ * none this editor knows. A symbol: copies made with a spread keep it, saving and comparing ignore it.
+ * Checked once the import's key changes are known: see dropStaleKeptKeyIds.
+ */
+export const KEPT_TARGET_KEY_ID = Symbol('keptTargetKeyId');
+
+/** Set (by the import) on an option only this editor has: its ScriptImportTargetOnlyOption id. */
+export const TARGET_ONLY_OPTION_ID = Symbol('targetOnlyOptionId');
+
+/**
+ * A copy of an item this editor keeps on its own (the source doesn't have it) in which it and its children with
+ * a library link are marked KEPT_TARGET_KEY_ID: the import doesn't rename them, so their link is checked too.
+ * A copy, because the item is also this editor's current one, which the merged result is compared with.
+ */
+function markKeptLinks<T>(value: T): T {
+    if (Array.isArray(value)) return value.map(markKeptLinks) as T;
+    if (!value || typeof value !== 'object') return value;
+    const out: Record<string | symbol, any> = {};
+    Object.entries(value).forEach(([k, v]) => { out[k] = markKeptLinks(v); });
+    if (out.keyId) out[KEPT_TARGET_KEY_ID] = true;
+    return out as T;
+}
+
+/**
+ * The name an item stores, which its library key must have (as parseImportedDataKeys matches them): an
+ * option's value; otherwise its key, else a screen item's id or a diagnosis, problem or symptom's name.
+ */
+export function referenceName(item: Record<string, any>): string {
+    if ('value' in item) return `${item.value ?? ''}`.trim();
+    if (item.key) return `${item.key}`.trim();
+    return `${('label' in item ? item.id : item.name) ?? ''}`.trim();
+}
+
+/**
+ * Unlinks the items marked KEPT_TARGET_KEY_ID (anywhere in `entities`) whose key, as the library has it after
+ * the import, no longer has the item's name: the source renamed the item without a link, or the import renames
+ * that key (also for items only this editor has, which the imported script keeps as they are). Kept, the link would describe another key, and the next change to that key would rewrite the
+ * item's name (and so what devices record). Returns what was unlinked.
+ */
+export function dropStaleKeptKeyIds(entities: any[], libraryKeyName: (uniqueKey: string) => string | undefined) {
+    const unlinked: { name: string; keyName: string; label: string; optionId?: string }[] = [];
+    const seen = new Set<any>();
+    const visit = (value: any) => {
+        if (!value || typeof value !== 'object' || seen.has(value)) return;
+        seen.add(value);
+        if (Array.isArray(value)) return value.forEach(visit);
+        if (value[KEPT_TARGET_KEY_ID] && value.keyId) {
+            const keyName = libraryKeyName(`${value.keyId}`);
+            const name = referenceName(value);
+            if (keyName !== undefined && name && keyName.trim() !== name) {
+                value.keyId = ''; // as the source has it (key_id columns are NOT NULL DEFAULT '')
+                const optionId = value[TARGET_ONLY_OPTION_ID];
+                unlinked.push({ name, keyName: keyName.trim(), label: `${value.label || value.name || value.title || name}`, ...(optionId ? { optionId: `${optionId}` } : {}) });
+            }
+        }
+        Object.values(value).forEach(visit);
+    };
+    visit(entities);
+    return unlinked;
 }
 
 export type ListSpec = {
@@ -189,26 +265,68 @@ function normalizeForCompare(value: any, ignore: Set<string>): any {
         const out: Record<string, any> = {};
         for (const key of Object.keys(value)) {
             if (VOLATILE_KEYS.has(key) || ID_KEYS.has(key) || ignore.has(key)) continue;
-            out[key] = FILE_KEYS.has(key) ? normalizeFileRef(value[key]) : normalizeForCompare(value[key], ignore);
+            const normalized = FILE_KEYS.has(key) ? normalizeFileRef(value[key]) : normalizeForCompare(value[key], ignore);
+            // empty is empty at any depth, like mergeEntity's per-property compare: a copied screen
+            // stores skipToScreenId null where the source has '' (or no key), and that is not an edit
+            if (normalizeEmpty(normalized) !== null) out[key] = normalized;
         }
         return out;
     }
-    return value;
+    return normalizeEmpty(value);
 }
 
+/**
+ * Drops keyId wherever only one of the two (normalized) values has one, at any depth. An import fills in
+ * the keyId of items that have none by matching the library (name, label, type), so the same item can
+ * carry one on one side only: an editor's recorded copy of its own script never went through that.
+ * A keyId on both sides that differs is still a change.
+ */
+function withoutOneSidedKeyIds(a: any, b: any): [any, any] {
+    if (Array.isArray(a) && Array.isArray(b)) {
+        const pairs = a.map((item, index) => (index < b.length ? withoutOneSidedKeyIds(item, b[index]) : [item, undefined]));
+        return [pairs.map(([x]) => x), b.map((item, index) => (index < a.length ? pairs[index][1] : item))];
+    }
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) || Array.isArray(b)) return [a, b];
+    const outA: Record<string, any> = {};
+    const outB: Record<string, any> = {};
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        if (key === 'keyId' && ((key in a) !== (key in b))) continue;
+        const [x, y] = withoutOneSidedKeyIds(a[key], b[key]);
+        if (key in a) outA[key] = x;
+        if (key in b) outB[key] = y;
+    }
+    return [outA, outB];
+}
+
+/** Whether an item changed since a recorded copy of it (base or target base): see withoutOneSidedKeyIds. */
 function changed(a: any, b: any, spec?: ListSpec) {
     const ignore = new Set(spec?.ignore || []);
-    return !sameValue(normalizeForCompare(a || {}, ignore), normalizeForCompare(b || {}, ignore));
+    const [x, y] = withoutOneSidedKeyIds(normalizeForCompare(a || {}, ignore), normalizeForCompare(b || {}, ignore));
+    return !sameValue(x, y);
 }
 
-/** True when the two entities differ in content (ids, timestamps and versions are ignored). */
+/**
+ * True when the two entities differ in content (ids, timestamps and versions are ignored). For a merged
+ * entity against this editor's current one: there a keyId gained is a change to save.
+ */
 export function contentChanged(a: any, b: any) {
-    return changed(a, b);
+    return !sameValue(normalizeForCompare(a || {}, new Set()), normalizeForCompare(b || {}, new Set()));
+}
+
+/** A target base for something that did not exist on the target after the last import. */
+const ABSENT_IN_TARGET_BASE = Object.freeze({}) as Record<string, any>;
+
+/** The target base of a nested list, following the conventions of mergeEntity's `targetBase`. */
+function childTargetBase(targetBase: any, key: string): any[] | null | undefined {
+    if (targetBase === undefined) return undefined;
+    if (targetBase === null) return null;
+    return Array.isArray(targetBase?.[key]) ? targetBase[key] : [];
 }
 
 /**
  * Merge the properties of one entity (screen, field, option...). Nested lists are merged with mergeList.
  * `idMap` collects source id -> result id for matched items so references (forbidWith) can be remapped.
+ * `targetBase`: see the top of this file (undefined = same as `base`, null = unknown).
  */
 export function mergeEntity(
     source: any,
@@ -218,13 +336,16 @@ export function mergeEntity(
     path: string,
     report: MergeReport,
     idMap?: Map<string, string>,
+    targetBase?: any | null,
 ): any {
     const result: Record<string, any> = {};
     const keys = new Set([...Object.keys(source || {}), ...Object.keys(target || {})]);
     const children = spec.children || {};
     let conflict = false;
-    // Without a base it can't be told which side changed a value; the source's is used, and listed.
+    // Without the history it can't be told which side changed a value; the source's is used, and listed.
     const replacedWithoutHistory: string[] = [];
+    const keptTarget: string[] = [];
+    const tb = targetBase === undefined ? base : targetBase;
 
     keys.forEach((key) => {
         if (children[key]) {
@@ -235,6 +356,7 @@ export function mergeEntity(
                 children[key],
                 `${path} > ${key}`,
                 report,
+                childTargetBase(targetBase, key),
             );
             return;
         }
@@ -249,25 +371,44 @@ export function mergeEntity(
             result[key] = FILE_KEYS.has(key) ? (t === undefined ? s : t) : (s === undefined ? t : s);
             return;
         }
-        if (base && samePropValue(key, s, base?.[key]) && !samePropValue(key, t, base?.[key])) {
+        const listed = !VOLATILE_KEYS.has(key) && !ID_KEYS.has(key);
+        const sourceChanged = !base || !samePropValue(key, s, base?.[key]);
+        // Unknown target history: the target is not assumed to have changed anything.
+        const targetChanged = !!tb && !samePropValue(key, t, tb?.[key]);
+        if (base && !sourceChanged && targetChanged) {
             // only the target changed this property
+            result[key] = t;
+            // Listed only against a recorded target base: compared with the source's base, the target also
+            // differs wherever the last import itself kept this editor's value (key ids, confidentiality).
+            if (listed && target && t !== undefined && targetBase !== undefined) keptTarget.push(key);
+            return;
+        }
+        if (base && !sourceChanged && !targetChanged && targetBase !== null && t !== undefined) {
+            // Neither side changed it since the last import: this editor keeps what it had then.
             result[key] = t;
             return;
         }
-        if (base && !samePropValue(key, t, base?.[key]) && !samePropValue(key, s, base?.[key]) && !VOLATILE_KEYS.has(key)) {
+        if (base && sourceChanged && targetChanged && !VOLATILE_KEYS.has(key)) {
             conflict = true;
         }
-        if (!base && target && s !== undefined && t !== undefined && !VOLATILE_KEYS.has(key) && !ID_KEYS.has(key)) {
+        if ((!base || (targetBase === null && !sourceChanged)) && target && s !== undefined && t !== undefined && listed) {
             replacedWithoutHistory.push(key);
         }
         result[key] = s === undefined ? t : s;
     });
+
+    if (source && target && 'keyId' in result && result.keyId && result.keyId === target.keyId && normalizeEmpty(source.keyId) === null) {
+        (result as any)[KEPT_TARGET_KEY_ID] = true;
+    }
 
     if (conflict) {
         report.events.push({ kind: 'conflict_source_wins', path, identity: itemIdentity(spec, source), label: itemLabel(spec, source) });
     }
     if (replacedWithoutHistory.length) {
         report.events.push({ kind: 'replaced_without_history', path, identity: itemIdentity(spec, source), label: itemLabel(spec, source), props: replacedWithoutHistory });
+    }
+    if (keptTarget.length) {
+        report.events.push({ kind: 'kept_target_value', path, identity: itemIdentity(spec, source), label: itemLabel(spec, source), props: keptTarget });
     }
 
     if (idMap && spec.idField && source?.[spec.idField] && result[spec.idField]) {
@@ -277,7 +418,10 @@ export function mergeEntity(
     return result;
 }
 
-/** Three-way merge of a list. Source order wins; target-only items stay next to their target neighbours. */
+/**
+ * Three-way merge of a list. Source order wins; target-only items stay next to their target neighbours.
+ * `targetBase`: see the top of this file (undefined = same as `base`, null = unknown).
+ */
 export function mergeList(
     source: any[],
     target: any[],
@@ -285,12 +429,19 @@ export function mergeList(
     spec: ListSpec,
     path: string,
     report: MergeReport,
+    targetBase?: any[] | null,
 ): any[] {
     const sourceToTarget = pairLists(source, target, spec.identities);
     const targetToSource = invert(sourceToTarget);
     const sourceToBase = base ? pairLists(source, base, spec.identities) : new Map<number, number>();
     const targetToBase = base ? pairLists(target, base, spec.identities) : new Map<number, number>();
-
+    // What the target had after the last import, matched to the target's current items (same editor, same ids).
+    const targetToTargetBase = Array.isArray(targetBase) ? pairLists(target, targetBase, spec.identities) : null;
+    const targetBaseOf = (tIndex: number) => {
+        if (targetBase === undefined || targetBase === null) return targetBase;
+        const index = targetToTargetBase!.get(tIndex);
+        return index === undefined ? ABSENT_IN_TARGET_BASE : targetBase[index];
+    };
     const idMap = new Map<string, string>();
     const result: { item: any; targetIndex?: number }[] = [];
 
@@ -301,12 +452,15 @@ export function mergeList(
         const identity = itemIdentity(spec, sItem);
 
         if (tIndex === undefined) {
-            if (bItem !== undefined && !changed(sItem, bItem, spec)) {
-                // The target removed it since the last import and the source did not change it: keep the removal.
+            // The target removed it (since the last import, or that import kept the target's removal) and the
+            // source did not change it: keep the removal. With an unknown target history (older records) a
+            // removal here can't be told from a value this editor never took: the source's item comes back.
+            const removedHere = targetBase !== null;
+            if (bItem !== undefined && !changed(sItem, bItem, spec) && removedHere) {
                 report.events.push({ kind: 'kept_target_removal', path, identity, label: itemLabel(spec, sItem) });
                 return;
             }
-            if (bItem !== undefined) {
+            if (bItem !== undefined && removedHere) {
                 report.events.push({ kind: 'conflict_source_wins', path, identity, label: itemLabel(spec, sItem) });
             } else {
                 report.events.push({ kind: 'added_from_source', path, identity, label: itemLabel(spec, sItem) });
@@ -316,7 +470,7 @@ export function mergeList(
         }
 
         const tItem = target[tIndex];
-        const merged = mergeEntity(sItem, tItem, bItem, spec, `${path} > ${itemLabel(spec, sItem) || identity}`, report, idMap);
+        const merged = mergeEntity(sItem, tItem, bItem, spec, `${path} > ${itemLabel(spec, sItem) || identity}`, report, idMap, targetBaseOf(tIndex));
         result.push({ item: merged, targetIndex: tIndex });
     });
 
@@ -328,7 +482,10 @@ export function mergeList(
         const identity = itemIdentity(spec, tItem);
 
         if (bItem !== undefined) {
-            if (!changed(tItem, bItem, spec)) {
+            // The source removed it. It goes unless the target changed it since the last import.
+            const tbItem = targetBaseOf(tIndex);
+            const reference = tbItem === undefined || tbItem === null ? bItem : tbItem;
+            if (reference !== ABSENT_IN_TARGET_BASE && !changed(tItem, reference, spec)) {
                 report.events.push({ kind: 'removed_by_source', path, identity, label: itemLabel(spec, tItem) });
                 return;
             }
@@ -343,7 +500,7 @@ export function mergeList(
             const pos = result.findIndex(r => r.targetIndex === i);
             if (pos >= 0) { insertAt = pos + 1; break; }
         }
-        result.splice(insertAt, 0, { item: tItem, targetIndex: tIndex });
+        result.splice(insertAt, 0, { item: markKeptLinks(tItem), targetIndex: tIndex });
     });
 
     let items = result.map(r => r.item);
@@ -495,6 +652,7 @@ export function planEntityMerge({
     keepTargetOnly,
     newId,
     report,
+    targetBase,
 }: {
     kind: EntityKind;
     source: any[];
@@ -502,6 +660,11 @@ export function planEntityMerge({
     base: any[] | null;
     storedIdMap: Record<string, string>;
     keepTargetOnly: boolean;
+    /**
+     * This editor's entities as they were once the last import was published (this editor's ids).
+     * undefined = same as `base`, null = unknown (see the top of this file).
+     */
+    targetBase?: any[] | null;
     /** Id for a source entity that has no match on the target (called with the source id). */
     newId: (sourceId: string) => string;
     report: MergeReport;
@@ -556,20 +719,29 @@ export function planEntityMerge({
     }
 
     const plan: EntityMergePlan = { save: [], remove: [], keep: [], idMap: {} };
+    const targetBaseById = Array.isArray(targetBase) ? new Map(targetBase.map(t => [`${t[idField]}`, t])) : null;
+    const targetBaseOf = (targetId: string) => {
+        if (targetBase === undefined || targetBase === null) return targetBase;
+        return targetBaseById!.get(targetId) ?? ABSENT_IN_TARGET_BASE;
+    };
 
     source.forEach((s, index) => {
         const sid = `${s[idField]}`;
         const baseEntity = baseBySourceId.get(sid);
         const targetId = pairs.get(index);
         if (targetId) {
-            const merged = mergeEntity(s, targetById.get(targetId), baseEntity ?? null, spec, spec.label!(s), report);
+            const merged = mergeEntity(s, targetById.get(targetId), baseEntity ?? null, spec, spec.label!(s), report, undefined, targetBaseOf(targetId));
             merged[idField] = targetId;
             plan.save.push({ entity: merged, targetId, sourceId: sid, isNew: false });
             plan.idMap[sid] = targetId;
             return;
         }
         const previouslyMapped = storedIdMap[sid];
-        if (baseEntity && previouslyMapped && !targetById.has(previouslyMapped) && !changed(s, baseEntity, spec)) {
+        // Unknown target history (null): a deletion here can't be told from an entity this editor never took,
+        // so the source's entity is added again and listed. (An import whose drafts were undone is never
+        // recorded as published, so a known history only lacks it where this editor deleted it.)
+        const removedHere = targetBase !== null;
+        if (baseEntity && previouslyMapped && !targetById.has(previouslyMapped) && !changed(s, baseEntity, spec) && removedHere) {
             // Deleted on the target since the last import, unchanged on the source: keep the deletion.
             report.events.push({ kind: 'kept_target_removal', path: spec.label!(s), identity: sid, label: spec.label!(s) });
             return;
@@ -587,7 +759,9 @@ export function planEntityMerge({
         if (cameFromSource && base) {
             const sourceId = Object.keys(storedIdMap).find(k => storedIdMap[k] === tid)!;
             const baseEntity = baseBySourceId.get(sourceId);
-            if (baseEntity && !changed(t, baseEntity, spec)) {
+            // unchanged here since the last import: compared with what this editor had then, when known
+            const reference = targetBaseById ? targetBaseById.get(tid) : baseEntity;
+            if (baseEntity && reference && !changed(t, reference, spec)) {
                 plan.remove.push({ targetId: tid, entity: t, reason: 'removed_by_source' });
                 report.events.push({ kind: 'removed_by_source', path: kind, identity: tid, label: spec.label!(t) });
                 return;
@@ -717,11 +891,13 @@ export function mergeOptionKeys({
     const targetSet = new Set(target);
     const sourceSet = new Set(source);
     const added = source.filter(o => !targetSet.has(o));
-    if (additiveOnly || !base) {
+    if (additiveOnly) {
         return { options: [...target, ...added], added, removed: [] };
     }
-    const baseSet = new Set(base);
-    const removed = target.filter(o => baseSet.has(o) && !sourceSet.has(o));
+    // Without a base nothing is removed, but the order is the source's, as with one: otherwise a first import
+    // kept this editor's order and the next one (with a base) changed it, with nothing else to show for it.
+    const baseSet = new Set(base || []);
+    const removed = !base ? [] : target.filter(o => baseSet.has(o) && !sourceSet.has(o));
     const removedSet = new Set(removed);
     // Source order first; options that only the target has stay after their previous target neighbour.
     const result = [...source];
@@ -735,6 +911,12 @@ export function mergeOptionKeys({
         result.splice(insertAt, 0, o);
     });
     return { options: result, added, removed };
+}
+
+/** Items of `list` that have no counterpart in `source` (matched the way mergeList matches them). */
+export function itemsNotIn<T>(list: T[], source: any[], spec: ListSpec): T[] {
+    const paired = pairLists(list, source, spec.identities);
+    return list.filter((_, index) => !paired.has(index));
 }
 
 /** Summarise merge events for the import preview. */
