@@ -359,6 +359,12 @@
       "namedRegex": "^/data\\-keys(?:/)?$"
     },
     {
+      "page": "/data-keys/linked-lists",
+      "regex": "^/data\\-keys/linked\\-lists(?:/)?$",
+      "routeKeys": {},
+      "namedRegex": "^/data\\-keys/linked\\-lists(?:/)?$"
+    },
+    {
       "page": "/data-keys/merge",
       "regex": "^/data\\-keys/merge(?:/)?$",
       "routeKeys": {},

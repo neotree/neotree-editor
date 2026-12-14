@@ -272,6 +272,15 @@ type RouteHandlerConfig<Route extends AppRouteHandlerRoutes = AppRouteHandlerRou
   type __Unused = __Check
 }
 
+// Validate ../../app/(dashboard)/data-keys/linked-lists/page.tsx
+{
+  type __IsExpected<Specific extends AppPageConfig<"/data-keys/linked-lists">> = Specific
+  const handler = {} as typeof import("../../app/(dashboard)/data-keys/linked-lists/page.js")
+  type __Check = __IsExpected<typeof handler>
+  // @ts-ignore
+  type __Unused = __Check
+}
+
 // Validate ../../app/(dashboard)/data-keys/merge/batch/page.tsx
 {
   type __IsExpected<Specific extends AppPageConfig<"/data-keys/merge/batch">> = Specific
