@@ -143,4 +143,9 @@ assert.match(engine, /member\.kind === "data_key" && role !== "super_user"/, "on
 assert.match(engine, /assertContentEditable\(member\.kind === "data_key"/, "Content Sync locks apply to synced lists")
 assert.match(engine, /mayWrite: await makeWriteGuard\(userId, client \|\| db\) \}/, "both the sync and the align action use the guard")
 
+// A data key merge is reverted from its own snapshot, so it doesn't spread to linked lists.
+assert.match(dataKeySave, /if \(params\.dryRun \|\| params\.syncLinkedLists === false\) return saveDataKeysNow\(params\)/)
+const merge = read("databases/mutations/data-keys/_merge.ts")
+assert.equal((merge.match(/syncLinkedLists: false/g) || []).length, 2, "both key saves of a merge skip the linked lists")
+
 console.log("linked-option-lists: ok")

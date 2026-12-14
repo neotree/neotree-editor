@@ -80,6 +80,12 @@ export type SaveDataKeysParams = {
      * they can be previewed and reverted.
      */
     dryRun?: boolean;
+    /**
+     * Whether linked option lists (NEOAPP-1606) follow this save. Default yes for editor saves. A data key
+     * operation (merge) turns it off: it is reverted from a snapshot of its own scope only, and copies made in
+     * other lists would survive the revert. Those lists then show as not matching until they are aligned.
+     */
+    syncLinkedLists?: boolean;
     /** Reports the save's stages to the client that started it (see lib/in-progress). */
     progressKey?: string;
 };
@@ -248,7 +254,7 @@ async function buildOptionUnlinkPlan({
 export async function _saveDataKeys(params: SaveDataKeysParams): Promise<SaveDataKeysResponse> {
     // Options of linked data keys are kept identical to their linked lists (NEOAPP-1606). A dry run changes nothing.
     const saveAndSync = async () => {
-        if (params.dryRun) return saveDataKeysNow(params);
+        if (params.dryRun || params.syncLinkedLists === false) return saveDataKeysNow(params);
         const { withLinkedOptionListSync, getScreenKeyId } = await import('@/databases/mutations/linked-option-lists');
         const uniqueKeys = new Set(params.data.map((item) => `${item.uniqueKey || ''}`).filter(Boolean));
         return withLinkedOptionListSync({
