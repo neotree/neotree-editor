@@ -247,4 +247,9 @@ const publishTx2 = publishBody.slice(publishBody.indexOf("runContentTransaction(
 assert.match(publishTx2, /_expandPublishSelection\(\{ selection, userId, client: tx \}\)/, "the expansion is re-checked inside the transaction")
 assert.match(publishTx2, /countDraftSelection\(recheck\.selection\) !== countDraftSelection\(selection\)/)
 
+// 4. The browser forgets its local change log for what the server added.
+assert.match(publishBody, /results\.addedEntities = addedEntities/)
+const publishDraftsSource = readFileSync(resolve(process.cwd(), "app/(dashboard)/components/navigation/publish-drafts.tsx"), "utf8")
+assert.match(publishDraftsSource, /clearAddedPendingChanges\(res\.addedEntities\)/)
+
 console.log("draft-selection: ok")

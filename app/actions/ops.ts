@@ -56,7 +56,7 @@ import {
 import { and, count, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm"
 import type { DbOrTransaction } from "@/databases/pg/db-client"
 import { countDraftSelection, parseDraftSelection, selectionWhere, type DraftSelection } from "@/lib/draft-selection"
-import { _expandPublishSelection } from "@/databases/mutations/ops/_publish-selection"
+import { _expandPublishSelection, type AddedEntity } from "@/databases/mutations/ops/_publish-selection"
 import { describeError } from "@/lib/server/db-errors";
 
 export type PendingDraftQueueScope = "all" | "mine"
@@ -1546,6 +1546,7 @@ export async function publishData({
     // What the selected changes need goes out with them (a never-published script, a new or renamed key, …),
     // even when it is on another page of the queue; the publisher is told what was added.
     let selectionAdditions: string[] = []
+    let addedEntities: AddedEntity[] = []
     if (selection) {
       await assertSelectionInScope(selection, userId, "published")
       const expanded = await _expandPublishSelection({ selection, userId })
@@ -1557,6 +1558,7 @@ export async function publishData({
       }
       selection = expanded.selection
       selectionAdditions = expanded.added
+      addedEntities = expanded.addedEntities
       await assertSelectedChildrenHaveScripts(selection)
     }
 
@@ -1893,6 +1895,9 @@ export async function publishData({
         throw new Error(releaseLog.errors?.join(", ") || "Failed to save release changelog")
       }
     })
+
+    // Only now that they went out: the browser forgets its local change log for what the selection added.
+    if (addedEntities.length) results.addedEntities = addedEntities
 
     // Content sync: the published imports are new sync points; record this editor's side of them.
     if (promotedImportScriptIds.length) await recordTargetFingerprints(promotedImportScriptIds)

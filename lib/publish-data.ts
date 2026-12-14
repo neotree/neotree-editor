@@ -6,6 +6,8 @@ export type PublishDataResponse = {
   errors?: string[]
   warnings?: string[]
   blockingDetails?: unknown
+  /** Publishing a selection: what was added to it because the selected changes needed it (by queue entity type). */
+  addedEntities?: { entityType: string; ids: string[] }[]
 }
 
 export function isDataKeyIntegrityPublishDetails(

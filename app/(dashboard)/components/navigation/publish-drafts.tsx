@@ -40,6 +40,7 @@ import {
   isNuidSearchPublishDetails,
   type NuidSearchPublishDetails,
   isDataContractPublishDetails,
+  type PublishDataResponse,
 } from "@/lib/publish-data"
 import { NuidRelinkDialog } from "./nuid-relink-dialog"
 import type { DataContractWarning } from "@/lib/data-contract"
@@ -77,6 +78,14 @@ async function clearSelectedPendingChanges(entries: PendingDraftQueueEntry[]) {
     const entityType = pendingChangeEntityTypes[entry.entityType]
     const ids = new Set([entry.entityId, entry.draftId, entry.publishedEntityId].filter(Boolean) as string[])
     for (const id of ids) await pendingChangesAPI.clearEntityChanges(id, entityType)
+  }
+}
+
+/** What the server added to a published selection (a new script, a renamed key, …): forget its local log too. */
+async function clearAddedPendingChanges(added: NonNullable<PublishDataResponse["addedEntities"]>) {
+  for (const { entityType, ids } of added) {
+    const type = pendingChangeEntityTypes[entityType as PendingDraftQueueEntry["entityType"]]
+    for (const id of new Set(ids)) await pendingChangesAPI.clearEntityChanges(id, type)
   }
 }
 
@@ -229,6 +238,7 @@ export function PublishDrafts({ variant, selectedEntries, selectionNotes, trigge
         }
       } else {
         await clearLocalChanges()
+        if (isSelection && res.addedEntities?.length) await clearAddedPendingChanges(res.addedEntities)
 
         const published = isSelection ? `${selectionLabel} published successfully` : "Data published successfully"
         alert({

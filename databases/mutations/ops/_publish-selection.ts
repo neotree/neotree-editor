@@ -31,6 +31,9 @@ import { addToSelection, collectReferencedKeyIds, type DraftSelection } from '@/
  * Only changes the publisher may publish are added (theirs, or everyone's for an admin publishing everyone's).
  * Something needed that belongs to someone else is returned as `blocked`: the selection can't go out without it.
  */
+/** Something the expansion added, by the entity type the pending draft queue uses and every id it goes by. */
+export type AddedEntity = { entityType: 'script' | 'screen' | 'diagnosis' | 'problem' | 'data_key'; ids: string[] };
+
 export async function _expandPublishSelection({
     selection,
     userId,
@@ -40,7 +43,7 @@ export async function _expandPublishSelection({
     /** Whose drafts may be published: null = everyone's. */
     userId: string | null;
     client?: DbOrTransaction;
-}): Promise<{ selection: DraftSelection; added: string[]; blocked: string[] }> {
+}): Promise<{ selection: DraftSelection; added: string[]; blocked: string[]; addedEntities: AddedEntity[] }> {
     const next: DraftSelection = JSON.parse(JSON.stringify(selection));
     const added: string[] = [];
     const blocked = new Set<string>();
@@ -69,6 +72,7 @@ export async function _expandPublishSelection({
         client.select({
             id: pendingDeletion.id, scriptId: pendingDeletion.scriptId, screenScriptId: pendingDeletion.screenScriptId,
             diagnosisScriptId: pendingDeletion.diagnosisScriptId, problemScriptId: pendingDeletion.problemScriptId,
+            screenId: pendingDeletion.screenId, diagnosisId: pendingDeletion.diagnosisId, problemId: pendingDeletion.problemId,
             owner: pendingDeletion.createdByUserId,
         }).from(pendingDeletion),
     ]);
@@ -192,5 +196,34 @@ export async function _expandPublishSelection({
         }
     }
 
-    return { selection: next, added, blocked: Array.from(blocked) };
+    // What was added, so the publisher's browser can forget its local change log for those entities too.
+    const addedEntities: AddedEntity[] = [];
+    const newIds = <T>(after: T[], before: T[]) => after.filter((id) => !before.includes(id));
+    const idsOf = (...ids: unknown[]) => Array.from(new Set(ids.filter((id): id is string => typeof id === 'string' && !!id)));
+    newIds(next.scriptDraftIds, selection.scriptDraftIds).forEach((id) => {
+        const row = scriptRows.find((r) => r.id === id);
+        addedEntities.push({ entityType: 'script', ids: idsOf(id, row?.scriptId, (row?.data as any)?.scriptId) });
+    });
+    for (const [rows, after, before, entityType, idKey] of [
+        [screenRows, next.screenDraftIds, selection.screenDraftIds, 'screen', 'screenId'],
+        [diagnosisRows, next.diagnosisDraftIds, selection.diagnosisDraftIds, 'diagnosis', 'diagnosisId'],
+        [problemRows, next.problemDraftIds, selection.problemDraftIds, 'problem', 'problemId'],
+    ] as const) {
+        newIds(after, before).forEach((id) => {
+            const row = (rows as typeof screenRows).find((r) => r.id === id);
+            addedEntities.push({ entityType, ids: idsOf(id, row?.entityId, (row?.data as any)?.[idKey]) });
+        });
+    }
+    newIds(next.dataKeyDraftUuids, selection.dataKeyDraftUuids).forEach((id) => {
+        const row = keyRows.find((r) => r.id === id);
+        addedEntities.push({ entityType: 'data_key', ids: idsOf(id, row?.dataKeyId) });
+    });
+    newIds(next.pendingDeletionIds, selection.pendingDeletionIds).forEach((id) => {
+        const row = deletionRows.find((r) => r.id === id);
+        if (row?.screenId) addedEntities.push({ entityType: 'screen', ids: [row.screenId] });
+        else if (row?.diagnosisId) addedEntities.push({ entityType: 'diagnosis', ids: [row.diagnosisId] });
+        else if (row?.problemId) addedEntities.push({ entityType: 'problem', ids: [row.problemId] });
+    });
+
+    return { selection: next, added, blocked: Array.from(blocked), addedEntities };
 }
