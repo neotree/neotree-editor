@@ -3250,7 +3250,7 @@ fdir@^6.5.0:
   resolved "https://registry.yarnpkg.com/fdir/-/fdir-6.5.0.tgz#ed2ab967a331ade62f18d077dae192684d50d350"
   integrity sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==
 
-fflate@^0.8.2:
+fflate@^0.8.4:
   version "0.8.4"
   resolved "https://registry.yarnpkg.com/fflate/-/fflate-0.8.4.tgz#a30a20ba2cadec377d4a029cb9e530e9af10c880"
   integrity sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==
@@ -4567,9 +4567,9 @@ nodemailer-plugin-inline-base64@^2.1.1:
   integrity sha512-/cTnVq9vxZBDh5FjCOkPG5ioTs4o7flRuaqfDGLUfa5yeSMR21OW8hgWJIGuCHgcXmN5QHbR8IeujJeeOzi7uQ==
 
 nodemailer@^10.0.10:
-  version "10.6.4"
-  resolved "https://registry.yarnpkg.com/nodemailer/-/nodemailer-10.6.4.tgz#833a9821a29284f0b6689dee28ed6be251268338"
-  integrity sha512-uyC6SAynzDI8ANWhtOHb0crABGYgcCGXDLaavYYIH/NqL8upzRfAL/SW8LXPPx93JVFAqKMV6TFTPTc1HfRvxQ==
+  version "10.6.7"
+  resolved "https://registry.yarnpkg.com/nodemailer/-/nodemailer-10.6.7.tgz#4de09c5fde88a1540167b929a14cf4f06f7fbd14"
+  integrity sha512-oM3qCUHeOdWD7Y88IymeI/zl33dbg585hKl49e1inGhb5Z9fSOGSdrXXTCkbw6389t6Dhwf369nyF1z2tGnvLQ==
 
 normalize-path@^3.0.0:
   version "3.0.0"
@@ -4959,9 +4959,9 @@ punycode@^2.1.0:
   integrity sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==
 
 query-string@^10.0.0:
-  version "10.0.0"
-  resolved "https://registry.yarnpkg.com/query-string/-/query-string-10.0.0.tgz#fbc0743e6a0e0c1a600f2d1d399ce42521e17b0d"
-  integrity sha512-QYodx/Ywk8lCcOmsyupXVN91yWPAdjq0xVqE2FE2BHFYnma71C8txR8JCBptjzoUpkfAK7Qjua9VjYRTru4LYg==
+  version "10.0.1"
+  resolved "https://registry.yarnpkg.com/query-string/-/query-string-10.0.1.tgz#2d62b5cc29b8e0aaed2c6e735fe393eea72808f5"
+  integrity sha512-DomU7H6OZqUL42OM7JgUAqeO6Mti6RkjukP0i2Q0Zq9n34QQoNiL+Whpzm/s3GXfCBkuXTFlvzczWMvhbeSdpw==
   dependencies:
     filter-obj "^6.1.0"
     split-on-first "^4.0.0"
@@ -6213,12 +6213,12 @@ wrappy@1:
   integrity sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==
 
 write-excel-file@^4.1.1:
-  version "4.1.8"
-  resolved "https://registry.yarnpkg.com/write-excel-file/-/write-excel-file-4.1.8.tgz#f50f6261a1b61fbc6714edc0f1825f6eaf5196ad"
-  integrity sha512-EGv3LW5RAkNAnxjhj46mt/mPQkYkq8+UYnPw5JfUmFqhNoqfknN1auGMxefzJwNxyFNVOzo7Jj90FPHvFj7WEg==
+  version "4.1.13"
+  resolved "https://registry.yarnpkg.com/write-excel-file/-/write-excel-file-4.1.13.tgz#3703823cd20fe4cb32e355a76b7291715171bf6c"
+  integrity sha512-J433Em4spYSkeKFeNFuhULikGS/vgcewjHxQRjr9PXXFCoUqD/p/uyV4OOOJwH+JALhKT8rXIhMT3WN/hCs4ww==
   dependencies:
     archiver-node "^8.0.9"
-    fflate "^0.8.2"
+    fflate "^0.8.4"
 
 ws@^8.23.0, ws@~8.21.0:
   version "8.23.1"
