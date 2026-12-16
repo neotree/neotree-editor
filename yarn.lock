@@ -4865,9 +4865,9 @@ postcss@^8.5.29:
     source-map-js "^1.2.4"
 
 postgres@^4.1.1:
-  version "4.2.0"
-  resolved "https://registry.yarnpkg.com/postgres/-/postgres-4.2.0.tgz#48eed626bc484c399cc2071b64c672d142731e87"
-  integrity sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==
+  version "4.3.0"
+  resolved "https://registry.yarnpkg.com/postgres/-/postgres-4.3.0.tgz#9111f4ca570ed589d19a318383a7372ff33691c9"
+  integrity sha512-szNqTXEd4J7oYteLv420B2uDz1dVciUuS15aLjiJUdLma3vRpgxXJgX6cbYiAK8BfLmSwhhdnqe8xgC5Dsuy2w==
 
 preact-render-to-string@6.5.11:
   version "6.5.11"
