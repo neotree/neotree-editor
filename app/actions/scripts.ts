@@ -325,7 +325,8 @@ async function dataContractSaveWarnings(incoming: any[]): Promise<DataContractWa
             ...incoming.filter((s) => !published.data.some((p) => p.screenId === s?.screenId)),
         ];
 
-        const titles = new Map(published.data.map((s) => [s.scriptId, s.scriptTitle]));
+        // The contract keys scripts as devices do: by the old id when there is one.
+        const titles = new Map(published.data.map((s) => [s.oldScriptId || s.scriptId, s.scriptTitle]));
         const diff = diffDataContracts(buildDataContract(published.data), buildDataContract(after));
         return toDataContractWarning(diff, (id) => titles.get(id));
     } catch (e: any) {

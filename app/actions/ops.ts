@@ -1547,7 +1547,10 @@ export async function publishData({ scope, allowConfidentialDowngrade, allowData
       const publishedDrafts = withDrafts.data.filter((s) => s.isDraft && (!userId || s.draftCreatedByUserId === userId))
       const nextScreens = screensAfterPublish(liveScreens.data, publishedDrafts, deleted)
       const contractChanges = diffDataContracts(buildDataContract(liveScreens.data), buildDataContract(nextScreens))
-      const titles = new Map(nextScreens.concat(liveScreens.data).map((s) => [s.scriptId, s.scriptTitle]))
+      // The contract keys scripts as devices do: by the old id when there is one.
+      const titles = new Map(
+        nextScreens.concat(liveScreens.data).map((s) => [s.oldScriptId || s.scriptId, s.scriptTitle]),
+      )
       const dataContract = toDataContractWarning(contractChanges, (id) => titles.get(id))
       // Stop before publishing so the publisher can cancel, discard or confirm (allowDataContractChanges).
       // (Set on `results`: the finally block below returns it, overriding any other return value.)

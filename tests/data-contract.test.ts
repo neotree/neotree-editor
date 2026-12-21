@@ -230,3 +230,36 @@ assert.deepStrictEqual(
     [{ scriptId: "s5", key: "RESUSTYPE", kind: "option_removed", detail: "suc" }],
 );
 console.log("data-contract screen-order tests passed");
+
+// Device ids: screens and scripts carried over from the old editor are keyed by their old ids,
+// and select options are the values devices store (item.key on checklists, item.id elsewhere).
+assert.deepStrictEqual(
+    plain(
+        buildDataContract([
+            {
+                screenId: "new-screen",
+                scriptId: "new-script",
+                oldScreenId: "-OLDSCREEN",
+                oldScriptId: "-OLDSCRIPT",
+                type: "single_select",
+                key: "Outcome",
+                items: [{ id: "DC", key: "Discharged" }],
+            },
+            {
+                screenId: "c2",
+                scriptId: "new-script",
+                oldScriptId: "-OLDSCRIPT",
+                type: "checklist",
+                key: "Signs",
+                items: [{ id: "x1", key: "Fever" }],
+            },
+        ]),
+    ),
+    {
+        "-OLDSCRIPT": {
+            Outcome: { "-OLDSCREEN": { type: "single_select", options: ["DC"] } },
+            Signs: { c2: { type: "checklist", options: ["Fever"] } },
+        },
+    },
+);
+console.log("data-contract device-id tests passed");

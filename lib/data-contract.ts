@@ -56,6 +56,9 @@ type ContractField = {
 type ContractScreen = {
     screenId?: string | null;
     scriptId: string | null;
+    // Devices know screens and scripts carried over from the old editor by their old ids.
+    oldScreenId?: string | null;
+    oldScriptId?: string | null;
     type: string;
     key?: string | null;
     dataType?: string | null;
@@ -113,15 +116,16 @@ export function buildDataContract(screens: ContractScreen[]): DataContract {
     };
 
     for (const screen of screens) {
-        const scriptId = safeKey(screen.scriptId);
+        // Keyed by the ids devices store in sessions (see mapNewScreenToOld).
+        const scriptId = safeKey(screen.oldScriptId || screen.scriptId);
         if (!scriptId) continue;
-        const screenId = safeKey(screen.screenId);
+        const screenId = safeKey(screen.oldScreenId || screen.screenId);
 
-        // Select / checklist screens store one value per item: item.key, else item.id.
+        // Select screens store one value per item: item.key on checklists, item.id elsewhere.
         add(scriptId, safeKey(screen.key), screenId, {
             type: clean(screen.dataType) || screen.type,
             options: list<{ id: string; key?: string }>(screen.items)
-                .map((i) => clean(i.key || i.id))
+                .map((i) => clean(screen.type === "checklist" ? i.key || i.id : i.id))
                 .filter(Boolean),
             condition: clean(screen.condition),
         });
